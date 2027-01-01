@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { CategoryExpenseChart } from "@/components/charts/category-expense-chart";
+import { UpcomingBillRow } from "@/components/dashboard/upcoming-bill-row";
 import { SixMonthTrendChart } from "@/components/charts/six-month-trend-chart";
 import { formatMoney, toBanglaDigits } from "@/domain/format";
 import { RATE_SCALE } from "@/domain/money";
@@ -446,36 +447,13 @@ export function DashboardView({
             ) : (
               <ul className="space-y-2.5 text-sm">
                 {data.upcomingBills.map((bill) => (
-                  <li
-                    key={bill.id}
-                    className="flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate font-medium text-foreground">
-                        {bill.title}
-                      </p>
-                      <p
-                        className={cn(
-                          "text-xs",
-                          bill.isOverdue
-                            ? "font-medium text-destructive"
-                            : "text-muted-foreground",
-                        )}
-                      >
-                        {formatDhakaDate(bill.nextDueDate, digitStyle)}
-                        {bill.isOverdue
-                          ? ` (${BN.dashboard.overdueLabel})`
-                          : ""}
-                      </p>
-                    </div>
-                    <span className="shrink-0 font-semibold tabular-nums">
-                      {formatMoney(bill.amountMinor, {
-                        currency: bill.currency,
-                        digitStyle,
-                        masked: hidden,
-                      })}
-                    </span>
-                  </li>
+                  <UpcomingBillRow
+                    key={`${bill.id}-${bill.nextDueDate}`}
+                    bill={bill}
+                    todayDhaka={data.todayDhaka}
+                    digitStyle={digitStyle}
+                    masked={hidden}
+                  />
                 ))}
               </ul>
             )}

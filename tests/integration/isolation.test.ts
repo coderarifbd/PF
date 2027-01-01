@@ -38,8 +38,13 @@ import { getDashboardData } from "@/dal/dashboard";
 import {
   createLoan,
   createPerson,
+  deleteLoan,
+  deletePerson,
+  getLoansOverview,
   getPersonLedger,
   recordLoanRepayment,
+  updateLoan,
+  updatePerson,
 } from "@/dal/loans";
 import {
   copyBudgetsFromLastMonth,
@@ -48,9 +53,18 @@ import {
 } from "@/dal/budgets";
 import {
   createRecurringRule,
+  deleteRecurringRule,
+  listRecurringRules,
   processRecurringOccurrence,
+  updateRecurringRule,
 } from "@/dal/recurring";
-import { createSavingsGoal, setGoalAllocation } from "@/dal/goals";
+import {
+  createSavingsGoal,
+  deleteSavingsGoal,
+  listSavingsGoals,
+  setGoalAllocation,
+  updateSavingsGoal,
+} from "@/dal/goals";
 import {
   getAccountStatement,
   getPeriodReport,
@@ -778,6 +792,346 @@ describe.runIf(dbReady)(
       );
     } finally {
       await pool.query(`DELETE FROM "users" WHERE "id" = $1`, [userC.id]);
+    }
+  });
+
+  it("edits and deletes loans and people, keeping balances right and users isolated", async () => {
+    const balance = async () =>
+      (await getAccountWithBalanceById(userAAccountId, userA))!
+        .currentBalanceMinor;
+    const start = await balance();
+    const person = await createPerson({ name: "Rafiq" }, userA);
+    const created = await createLoan(
+      {
+        personId: person.id,
+        direction: "receivable",
+        currency: "BDT",
+        principalMinor: 100_000,
+        isOpeningDue: false,
+        accountId: userAAccountId,
+        dhakaDate: "2026-12-30",
+      },
+      userA,
+    );
+    if (!created.ok) throw new Error("loan not created");
+    const loanId = created.loan.id;
+    expect(await balance()).toBe(start - 100_000);
+
+    // User B can change nothing
+    expect(
+      await updateLoan({ loanId, principalMinor: 1 }, userB),
+    ).toEqual({ ok: false, reason: "NOT_FOUND" });
+    expect(await deleteLoan(loanId, userB)).toEqual({ ok: false });
+    expect(await updatePerson(person.id, { name: "X" }, userB)).toEqual({
+      ok: false,
+    });
+    expect(await deletePerson(person.id, userB)).toEqual({
+      ok: false,
+      reason: "NOT_FOUND",
+    });
+
+    // Editing the principal moves the balance with it
+    const edited = await updateLoan({ loanId, principalMinor: 60_000 }, userA);
+    expect(edited.ok).toBe(true);
+    expect(await balance()).toBe(start - 60_000);
+
+    await recordLoanRepayment(
+      {
+        loanId,
+        accountId: userAAccountId,
+        principalRepaymentMinor: 20_000,
+        interestMinor: 1_000,
+        dhakaDate: "2026-12-31",
+      },
+      userA,
+    );
+    expect(
+      await updateLoan({ loanId, principalMinor: 19_999 }, userA),
+    ).toMatchObject({ ok: false, reason: "BELOW_REPAID", repaidMinor: 20_000 });
+
+    // Status follows the corrected principal in both directions
+    await updateLoan({ loanId, principalMinor: 20_000 }, userA);
+    expect((await getPersonLedger(person.id, userA))!.loans[0]!.status).toBe(
+      "settled",
+    );
+    await updateLoan({ loanId, principalMinor: 50_000 }, userA);
+    const ledger = (await getPersonLedger(person.id, userA))!;
+    expect(ledger.loans[0]).toMatchObject({
+      status: "open",
+      remainingMinor: 30_000,
+    });
+
+    expect(await deletePerson(person.id, userA)).toEqual({
+      ok: false,
+      reason: "IN_USE",
+    });
+    const principalTx = ledger.history.find((h) => h.type === "loan_given")!;
+
+    // Deleting the loan removes its whole effect, and it cannot half come back
+    expect((await deleteLoan(loanId, userA)).ok).toBe(true);
+    expect(await balance()).toBe(start);
+    expect(await restoreTransaction(principalTx.id, userA)).toMatchObject({
+      ok: false,
+      reason: "LOAN_DELETED",
+    });
+    expect(await balance()).toBe(start);
+
+    expect(await deletePerson(person.id, userA)).toEqual({ ok: true });
+    expect(await getPersonLedger(person.id, userA)).toBeNull();
+  });
+
+  it("keeps the original exchange rate when a USD loan is corrected", async () => {
+    const usd = await createAccount(
+      {
+        name: "User A USD",
+        type: "payoneer",
+        currency: "USD",
+        openingBalanceMinor: 100_000,
+        openingDate: "2026-12-01",
+      },
+      userA,
+    );
+    const person = await createPerson({ name: "Sumon" }, userA);
+    const created = await createLoan(
+      {
+        personId: person.id,
+        direction: "payable",
+        currency: "USD",
+        principalMinor: 10_000,
+        isOpeningDue: false,
+        accountId: usd.id,
+        dhakaDate: "2026-12-30",
+      },
+      userA,
+    );
+    if (!created.ok) throw new Error("loan not created");
+    const txId = (await getPersonLedger(person.id, userA))!.history[0]!.id;
+    const readTx = () =>
+      withUserIdTransaction(userA.id, async (tx) =>
+        (await tx.select().from(transactions).where(eq(transactions.id, txId)))[0]!,
+      );
+    const before = await readTx();
+    await updateLoan(
+      { loanId: created.loan.id, principalMinor: 20_000 },
+      userA,
+    );
+    const after = await readTx();
+    expect(after.exchangeRateMicros).toBe(before.exchangeRateMicros);
+    expect(after.signedAmountMinor).toBe(20_000);
+    expect(after.baseAmountMinor).toBe(before.baseAmountMinor * 2);
+    await deleteLoan(created.loan.id, userA);
+    await deletePerson(person.id, userA);
+  });
+
+  it("edits and deletes recurring items and goals, isolated per user", async () => {
+    const ruleInput = {
+      title: "Rent",
+      type: "expense" as const,
+      accountId: userAAccountId,
+      amountMinor: 50_000,
+      frequency: "monthly" as const,
+      nextDueDate: "2026-10-31",
+    };
+    const rule = await createRecurringRule(ruleInput, userA);
+    if (!rule.ok) throw new Error("rule not created");
+    const ruleId = rule.rule.id;
+    const confirmed = await processRecurringOccurrence(
+      { ruleId, dueDate: "2026-10-31", action: "confirm" },
+      userA,
+    );
+    const readRule = async () =>
+      (await listRecurringRules(userA)).find((r) => r.id === ruleId);
+    expect((await readRule())!.nextDueDate).toBe("2026-11-30");
+
+    expect(await updateRecurringRule(ruleId, ruleInput, userB)).toEqual({
+      ok: false,
+      reason: "NOT_FOUND",
+    });
+    expect(await deleteRecurringRule(ruleId, userB)).toEqual({ ok: false });
+    expect(
+      await updateRecurringRule(
+        ruleId,
+        { ...ruleInput, categoryId: userBCategoryId },
+        userA,
+      ),
+    ).toEqual({ ok: false, reason: "INVALID_REFS" });
+    expect(await updateRecurringRule(ruleId, ruleInput, userA)).toEqual({
+      ok: false,
+      reason: "DATE_ALREADY_PROCESSED",
+    });
+
+    // An amount-only edit keeps the 31st as the schedule day
+    expect(
+      await updateRecurringRule(
+        ruleId,
+        { ...ruleInput, amountMinor: 55_000, nextDueDate: "2026-11-30" },
+        userA,
+      ),
+    ).toEqual({ ok: true });
+    expect(await readRule()).toMatchObject({
+      amountMinor: 55_000,
+      dayOfMonth: 31,
+    });
+
+    // Confirmed transactions survive deleting the rule
+    expect(await deleteRecurringRule(ruleId, userA)).toEqual({ ok: true });
+    expect(await readRule()).toBeUndefined();
+    const txId = confirmed.ok ? confirmed.transactionId! : "";
+    expect(await getTransactionById(txId, userA)).not.toBeNull();
+
+    const goal = await createSavingsGoal(
+      { name: "Laptop", accountId: userAAccountId, targetMinor: 90_000 },
+      userA,
+    );
+    if (!goal.ok) throw new Error("goal not created");
+    const { goalId } = goal;
+    await setGoalAllocation({ goalId, allocatedMinor: 1_000 }, userA);
+    const other = await createAccount(
+      {
+        name: "User A Other",
+        type: "savings",
+        currency: "BDT",
+        openingBalanceMinor: 0,
+        openingDate: "2026-12-01",
+      },
+      userA,
+    );
+    const goalInput = {
+      goalId,
+      name: "Phone",
+      accountId: other.id,
+      targetMinor: 80_000,
+    };
+    expect(await updateSavingsGoal(goalInput, userB)).toEqual({
+      ok: false,
+      reason: "NOT_FOUND",
+    });
+    expect(await deleteSavingsGoal(goalId, userB)).toEqual({ ok: false });
+    expect(await updateSavingsGoal(goalInput, userA)).toEqual({
+      ok: false,
+      reason: "HAS_ALLOCATION",
+    });
+    await setGoalAllocation({ goalId, allocatedMinor: 0 }, userA);
+    expect(await updateSavingsGoal(goalInput, userA)).toEqual({ ok: true });
+    const goals = await listSavingsGoals(userA);
+    expect(goals.find((g) => g.id === goalId)).toMatchObject({
+      name: "Phone",
+      accountId: other.id,
+      targetMinor: 80_000,
+    });
+    await setGoalAllocation({ goalId, allocatedMinor: 0 }, userA);
+    expect(await deleteSavingsGoal(goalId, userA)).toEqual({ ok: true });
+  });
+
+  it("reopens a settled loan when its repayment is deleted, and blocks restoring into overpayment", async () => {
+    const before = (await getDashboardData(userA)).dues;
+    const person = await createPerson({ name: "Jamal" }, userA);
+    const created = await createLoan(
+      {
+        personId: person.id,
+        direction: "receivable",
+        currency: "BDT",
+        principalMinor: 40_000,
+        isOpeningDue: true,
+        dhakaDate: "2026-12-01",
+        dueDate: "2026-12-10",
+      },
+      userA,
+    );
+    if (!created.ok) throw new Error("loan not created");
+    const repay = () =>
+      recordLoanRepayment(
+        {
+          loanId: created.loan.id,
+          accountId: userAAccountId,
+          principalRepaymentMinor: 40_000,
+          dhakaDate: "2026-12-05",
+        },
+        userA,
+      );
+    const ledger = async () => (await getPersonLedger(person.id, userA))!;
+    const due = async () =>
+      (await getDashboardData(userA)).dues.receivablesBaseMinor -
+      before.receivablesBaseMinor;
+
+    expect(await repay()).toMatchObject({ ok: true, settled: true });
+    expect(await due()).toBe(0);
+    const repaymentId = (await ledger()).history[0]!.id;
+
+    await softDeleteTransaction(repaymentId, userA);
+    expect((await ledger()).loans[0]).toMatchObject({
+      status: "open",
+      remainingMinor: 40_000,
+      isOverdue: true,
+    });
+    expect((await ledger()).receivableBaseMinor).toBe(40_000);
+    expect(await due()).toBe(40_000);
+    const overview = await getLoansOverview(userA);
+    expect(overview.overdueLoans.some((l) => l.id === created.loan.id)).toBe(
+      true,
+    );
+
+    // Restoring settles it again
+    expect((await restoreTransaction(repaymentId, userA)).ok).toBe(true);
+    expect((await ledger()).loans[0]!.status).toBe("settled");
+    expect(await due()).toBe(0);
+
+    // Repaid again after deletion: the old repayment cannot come back on top
+    await softDeleteTransaction(repaymentId, userA);
+    expect(await repay()).toMatchObject({ ok: true, settled: true });
+    expect(await restoreTransaction(repaymentId, userA)).toMatchObject({
+      ok: false,
+      reason: "LOAN_OVERPAID",
+    });
+    await deleteLoan(created.loan.id, userA);
+    await deletePerson(person.id, userA);
+  });
+
+  it("permanently deletes transactions that came from recurring items", async () => {
+    const other = await createAccount(
+      {
+        name: "User A Transfer Target",
+        type: "savings",
+        currency: "BDT",
+        openingBalanceMinor: 0,
+        openingDate: "2026-12-01",
+      },
+      userA,
+    );
+    for (const type of ["expense", "transfer"] as const) {
+      const rule = await createRecurringRule(
+        {
+          title: `Purge ${type}`,
+          type,
+          accountId: userAAccountId,
+          toAccountId: type === "transfer" ? other.id : null,
+          amountMinor: 5_000,
+          frequency: "monthly",
+          nextDueDate: "2026-11-05",
+        },
+        userA,
+      );
+      if (!rule.ok) throw new Error("rule not created");
+      const occurrence = {
+        ruleId: rule.rule.id,
+        dueDate: "2026-11-05",
+        action: "confirm" as const,
+      };
+      const done = await processRecurringOccurrence(occurrence, userA);
+      const txId = done.ok ? done.transactionId! : "";
+
+      await softDeleteTransaction(txId, userA);
+      expect(await permanentlyDeleteTransaction(txId, userB)).toEqual({
+        ok: false,
+      });
+      expect(await permanentlyDeleteTransaction(txId, userA)).toEqual({
+        ok: true,
+      });
+      // The date still counts as processed, so it cannot be posted twice
+      expect(await processRecurringOccurrence(occurrence, userA)).toEqual({
+        ok: false,
+        reason: "ALREADY_PROCESSED",
+      });
     }
   });
 

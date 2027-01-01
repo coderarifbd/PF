@@ -324,3 +324,102 @@ export async function setGoalAllocation(
     return { ok: true };
   }, user);
 }
+
+export async function updateSavingsGoal(
+  input: {
+    goalId: string;
+    name: string;
+    accountId: string;
+    targetMinor: number;
+    targetDate?: string | null;
+  },
+  user?: AuthenticatedUser,
+): Promise<
+  | { ok: true }
+  | { ok: false; reason: "NOT_FOUND" | "ACCOUNT_NOT_FOUND" | "HAS_ALLOCATION" }
+> {
+  if (!Number.isSafeInteger(input.targetMinor) || input.targetMinor <= 0) {
+    throw new Error("Target amount must be positive.");
+  }
+
+  return withUserDb(async (tx, userId) => {
+    const where = and(
+      eq(savingsGoals.userId, userId),
+      eq(savingsGoals.id, input.goalId),
+    );
+    const existing = (
+      await tx.select().from(savingsGoals).where(where).limit(1).for("update")
+    )[0];
+    if (!existing) return { ok: false, reason: "NOT_FOUND" };
+
+    if (input.accountId !== existing.accountId) {
+      const acc = await tx
+        .select({ id: accounts.id })
+        .from(accounts)
+        .where(
+          and(eq(accounts.userId, userId), eq(accounts.id, input.accountId)),
+        )
+        .limit(1);
+      if (!acc[0]) return { ok: false, reason: "ACCOUNT_NOT_FOUND" };
+
+      // Allocated money belongs to the old account's balance and currency.
+      const alloc = await tx
+        .select({ id: goalAllocations.id })
+        .from(goalAllocations)
+        .where(
+          and(
+            eq(goalAllocations.userId, userId),
+            eq(goalAllocations.goalId, existing.id),
+            sql`${goalAllocations.allocatedMinor} > 0`,
+          ),
+        )
+        .limit(1);
+      if (alloc[0]) return { ok: false, reason: "HAS_ALLOCATION" };
+    }
+
+    const [updated] = await tx
+      .update(savingsGoals)
+      .set({
+        name: input.name.trim(),
+        accountId: input.accountId,
+        targetMinor: input.targetMinor,
+        targetDate: input.targetDate || null,
+        updatedAt: new Date(),
+      })
+      .where(where)
+      .returning();
+    await tx.insert(auditLog).values({
+      userId,
+      entityType: "savings_goal",
+      entityId: existing.id,
+      action: "update",
+      beforeJson: existing,
+      afterJson: updated,
+    });
+    return { ok: true };
+  }, user);
+}
+
+/** Deletes a goal and its allocation. No account balance changes. */
+export async function deleteSavingsGoal(
+  goalId: string,
+  user?: AuthenticatedUser,
+): Promise<{ ok: boolean }> {
+  return withUserDb(async (tx, userId) => {
+    const [deleted] = await tx
+      .delete(savingsGoals)
+      .where(and(eq(savingsGoals.userId, userId), eq(savingsGoals.id, goalId)))
+      .returning();
+    if (!deleted) return { ok: false };
+
+    await tx.insert(auditLog).values({
+      userId,
+      entityType: "savings_goal",
+      entityId: deleted.id,
+      action: "hard_delete",
+      beforeJson: deleted,
+      afterJson: null,
+    });
+    return { ok: true };
+  }, user);
+}

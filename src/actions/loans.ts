@@ -1,8 +1,17 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
 import { z } from "zod";
-import { createLoan, createPerson, recordLoanRepayment } from "@/dal/loans";
+import {
+  createLoan,
+  createPerson,
+  deleteLoan,
+  deletePerson,
+  recordLoanRepayment,
+  updateLoan,
+  updatePerson,
+} from "@/dal/loans";
 import { formatMoney, parseMoneyInputToMinor } from "@/domain/format";
 import { getDhakaDateString } from "@/domain/timezone";
 import { BN } from "@/i18n/bn";
@@ -203,6 +212,138 @@ export async function recordRepaymentAction(
     revalidatePath("/transactions");
     revalidatePath("/dashboard");
     return { status: "success", message: BN.loans.savedRepayment };
+  } catch {
+    return { status: "error", message: BN.auth.genericError };
+  }
+}
+
+function revalidateLoanPaths(personId: string) {
+  revalidatePath("/loans");
+  revalidatePath(`/loans/${personId}`);
+  revalidatePath("/accounts");
+  revalidatePath("/transactions");
+  revalidatePath("/transactions/trash");
+  revalidatePath("/dashboard");
+}
+
+export async function updatePersonAction(
+  _prev: ActionResult,
+  formData: FormData,
+): Promise<ActionResult> {
+  const parsed = createPersonSchema
+    .extend({ personId: z.string().uuid() })
+    .safeParse({
+      personId: formData.get("personId"),
+      name: formData.get("name"),
+      phone: formData.get("phone") || undefined,
+      note: formData.get("note") || undefined,
+    });
+  if (!parsed.success) {
+    return {
+      status: "error",
+      message: parsed.error.issues[0]?.message ?? BN.auth.genericError,
+    };
+  }
+
+  try {
+    const { personId, ...input } = parsed.data;
+    const res = await updatePerson(personId, input);
+    if (!res.ok) return { status: "error", message: BN.loans.personNotFound };
+    revalidateLoanPaths(personId);
+    return { status: "success", message: BN.loans.updated };
+  } catch {
+    return { status: "error", message: BN.auth.genericError };
+  }
+}
+
+export async function deletePersonAction(
+  personId: string,
+): Promise<ActionResult> {
+  const id = z.string().uuid().safeParse(personId);
+  if (!id.success) return { status: "error", message: BN.loans.personNotFound };
+
+  try {
+    const res = await deletePerson(id.data);
+    if (!res.ok) {
+      return {
+        status: "error",
+        message:
+          res.reason === "IN_USE"
+            ? BN.loans.personInUse
+            : BN.loans.personNotFound,
+      };
+    }
+  } catch {
+    return { status: "error", message: BN.auth.genericError };
+  }
+
+  // The person's page no longer exists, so leave it from the server.
+  revalidatePath("/loans");
+  redirect("/loans");
+}
+
+const updateLoanSchema = createLoanSchema
+  .pick({ amountRaw: true, dueDate: true, note: true })
+  .extend({ loanId: z.string().uuid() });
+
+export async function updateLoanAction(
+  _prev: ActionResult,
+  formData: FormData,
+): Promise<ActionResult> {
+  const parsed = updateLoanSchema.safeParse({
+    loanId: formData.get("loanId"),
+    amountRaw: formData.get("amount"),
+    dueDate: formData.get("dueDate") || "",
+    note: formData.get("note") || undefined,
+  });
+  if (!parsed.success) {
+    return {
+      status: "error",
+      message: parsed.error.issues[0]?.message ?? BN.auth.genericError,
+    };
+  }
+
+  const principalMinor = parseMoneyInputToMinor(parsed.data.amountRaw);
+  if (principalMinor === null || principalMinor <= 0) {
+    return { status: "error", message: "শূন্যের বেশি সঠিক পরিমাণ লিখুন।" };
+  }
+
+  try {
+    const res = await updateLoan({
+      loanId: parsed.data.loanId,
+      principalMinor,
+      dueDate: parsed.data.dueDate || null,
+      note: parsed.data.note,
+    });
+    if (!res.ok) {
+      if (res.reason === "BELOW_REPAID") {
+        const repaid = formatMoney(res.repaidMinor, {
+          currency: res.currency,
+          digitStyle: "bn",
+        });
+        return {
+          status: "error",
+          message: BN.loans.principalBelowRepaid(repaid),
+        };
+      }
+      return { status: "error", message: BN.loans.loanNotFound };
+    }
+    revalidateLoanPaths(res.personId);
+    return { status: "success", message: BN.loans.updated };
+  } catch {
+    return { status: "error", message: BN.auth.genericError };
+  }
+}
+
+export async function deleteLoanAction(loanId: string): Promise<ActionResult> {
+  const id = z.string().uuid().safeParse(loanId);
+  if (!id.success) return { status: "error", message: BN.loans.loanNotFound };
+
+  try {
+    const res = await deleteLoan(id.data);
+    if (!res.ok) return { status: "error", message: BN.loans.loanNotFound };
+    revalidateLoanPaths(res.personId);
+    return { status: "success" };
   } catch {
     return { status: "error", message: BN.auth.genericError };
   }

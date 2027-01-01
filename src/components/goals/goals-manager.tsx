@@ -3,13 +3,16 @@
 import { useActionState } from "react";
 import {
   createSavingsGoalAction,
+  deleteSavingsGoalAction,
   updateGoalAllocationAction,
+  updateSavingsGoalAction,
 } from "@/actions/goals";
 import type { ActionResult } from "@/actions/accounts";
 import type { SavingsGoalView } from "@/dal/goals";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RecordActions } from "@/components/ui/record-actions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   formatMoney,
@@ -21,11 +24,95 @@ import { BN } from "@/i18n/bn";
 
 const initialState: ActionResult = { status: "idle" };
 
+interface AccountOption {
+  id: string;
+  name: string;
+  currency: string;
+}
+
+function GoalFields({
+  idPrefix,
+  accounts,
+  goal,
+}: {
+  idPrefix: string;
+  accounts: AccountOption[];
+  goal?: SavingsGoalView;
+}) {
+  // An archived account is not in the list but must stay selected when editing.
+  const options =
+    goal && !accounts.some((a) => a.id === goal.accountId)
+      ? [
+          { id: goal.accountId, name: goal.accountName, currency: goal.currency },
+          ...accounts,
+        ]
+      : accounts;
+
+  return (
+    <>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-name`}>{BN.goals.nameLabel}</Label>
+        <Input
+          id={`${idPrefix}-name`}
+          name="name"
+          required
+          defaultValue={goal?.name}
+          placeholder={BN.goals.namePlaceholder}
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-acc`}>{BN.goals.accountLabel}</Label>
+        <select
+          id={`${idPrefix}-acc`}
+          name="accountId"
+          required
+          defaultValue={goal?.accountId}
+          className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
+        >
+          {options.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.name} ({a.currency})
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-target`}>
+          {BN.goals.targetAmountLabel}
+        </Label>
+        <Input
+          id={`${idPrefix}-target`}
+          name="target"
+          type="text"
+          inputMode="decimal"
+          required
+          defaultValue={goal ? (goal.targetMinor / 100).toFixed(2) : undefined}
+          placeholder="যেমন: ১০০০০০"
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-date`}>{BN.goals.targetDateLabel}</Label>
+        <Input
+          id={`${idPrefix}-date`}
+          name="targetDate"
+          type="date"
+          defaultValue={goal?.targetDate ?? undefined}
+        />
+      </div>
+    </>
+  );
+}
+
 function GoalCard({
   goal,
+  accounts,
   digitStyle,
 }: {
   goal: SavingsGoalView;
+  accounts: AccountOption[];
   digitStyle: DigitStyle;
 }) {
   const [state, formAction, isPending] = useActionState(
@@ -125,6 +212,20 @@ function GoalCard({
             </p>
           ) : null}
         </form>
+
+        <RecordActions
+          label={goal.name}
+          onSave={updateSavingsGoalAction}
+          onDelete={() => deleteSavingsGoalAction(goal.id)}
+          confirmDelete={BN.goals.confirmDelete}
+        >
+          <input type="hidden" name="goalId" value={goal.id} />
+          <GoalFields
+            idPrefix={`goal-${goal.id}`}
+            accounts={accounts}
+            goal={goal}
+          />
+        </RecordActions>
       </CardContent>
     </Card>
   );
@@ -136,7 +237,7 @@ export function GoalsManager({
   digitStyle,
 }: {
   goals: SavingsGoalView[];
-  accounts: Array<{ id: string; name: string; currency: string }>;
+  accounts: AccountOption[];
   digitStyle: DigitStyle;
 }) {
   const [createState, createAction, isCreating] = useActionState(
@@ -155,7 +256,12 @@ export function GoalsManager({
       ) : (
         <div className="grid gap-4 sm:grid-cols-2">
           {goals.map((g) => (
-            <GoalCard key={g.id} goal={g} digitStyle={digitStyle} />
+            <GoalCard
+              key={g.id}
+              goal={g}
+              accounts={accounts}
+              digitStyle={digitStyle}
+            />
           ))}
         </div>
       )}
@@ -167,50 +273,7 @@ export function GoalsManager({
         <CardContent>
           <form action={createAction} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="goal-name">{BN.goals.nameLabel}</Label>
-                <Input
-                  id="goal-name"
-                  name="name"
-                  required
-                  placeholder={BN.goals.namePlaceholder}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="goal-acc">{BN.goals.accountLabel}</Label>
-                <select
-                  id="goal-acc"
-                  name="accountId"
-                  required
-                  className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({a.currency})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="goal-target">
-                  {BN.goals.targetAmountLabel}
-                </Label>
-                <Input
-                  id="goal-target"
-                  name="target"
-                  type="text"
-                  inputMode="decimal"
-                  required
-                  placeholder="যেমন: ১০০০০০"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="goal-date">{BN.goals.targetDateLabel}</Label>
-                <Input id="goal-date" name="targetDate" type="date" />
-              </div>
+              <GoalFields idPrefix="goal" accounts={accounts} />
             </div>
 
             {createState.status === "error" && createState.message ? (

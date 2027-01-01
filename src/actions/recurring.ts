@@ -4,8 +4,10 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import {
   createRecurringRule,
+  deleteRecurringRule,
   processRecurringOccurrence,
   toggleRecurringRuleActive,
+  updateRecurringRule,
 } from "@/dal/recurring";
 import { parseMoneyInputToMinor } from "@/domain/format";
 import { getDhakaDateString } from "@/domain/timezone";
@@ -34,10 +36,16 @@ const processDueSchema = z.object({
   amountRaw: z.string().optional(),
 });
 
-export async function createRecurringRuleAction(
-  _prev: ActionResult,
-  formData: FormData,
-): Promise<ActionResult> {
+type ParsedRule =
+  | { ok: false; message: string }
+  | {
+      ok: true;
+      rule: Omit<z.infer<typeof createRuleSchema>, "amountRaw"> & {
+        amountMinor: number;
+      };
+    };
+
+function parseRuleForm(formData: FormData): ParsedRule {
   const parsed = createRuleSchema.safeParse({
     title: formData.get("title"),
     type: formData.get("type") || "expense",
@@ -52,34 +60,78 @@ export async function createRecurringRuleAction(
 
   if (!parsed.success) {
     return {
-      status: "error",
+      ok: false,
       message: parsed.error.issues[0]?.message ?? BN.auth.genericError,
     };
   }
 
-  const amountMinor = parseMoneyInputToMinor(parsed.data.amountRaw);
+  const { amountRaw, ...rest } = parsed.data;
+  const amountMinor = parseMoneyInputToMinor(amountRaw);
   if (amountMinor === null || amountMinor <= 0) {
-    return { status: "error", message: "শূন্যের বেশি সঠিক পরিমাণ লিখুন।" };
+    return { ok: false, message: "শূন্যের বেশি সঠিক পরিমাণ লিখুন।" };
   }
+  return { ok: true, rule: { ...rest, amountMinor } };
+}
+
+export async function createRecurringRuleAction(
+  _prev: ActionResult,
+  formData: FormData,
+): Promise<ActionResult> {
+  const parsed = parseRuleForm(formData);
+  if (!parsed.ok) return { status: "error", message: parsed.message };
 
   try {
-    const res = await createRecurringRule({
-      title: parsed.data.title,
-      type: parsed.data.type,
-      accountId: parsed.data.accountId,
-      toAccountId: parsed.data.toAccountId || null,
-      categoryId: parsed.data.categoryId || null,
-      amountMinor,
-      frequency: parsed.data.frequency,
-      nextDueDate: parsed.data.nextDueDate,
-      note: parsed.data.note,
-    });
+    const res = await createRecurringRule(parsed.rule);
     if (!res.ok) {
-      return { status: "error", message: "অ্যাকাউন্ট বা তথ্য সঠিক নয়।" };
+      return { status: "error", message: BN.recurring.invalidRefs };
     }
     revalidatePath("/recurring");
     revalidatePath("/dashboard");
     return { status: "success", message: BN.recurring.savedRule };
+  } catch {
+    return { status: "error", message: BN.auth.genericError };
+  }
+}
+
+export async function updateRecurringRuleAction(
+  _prev: ActionResult,
+  formData: FormData,
+): Promise<ActionResult> {
+  const id = z.string().uuid().safeParse(formData.get("ruleId"));
+  if (!id.success) return { status: "error", message: BN.auth.genericError };
+  const parsed = parseRuleForm(formData);
+  if (!parsed.ok) return { status: "error", message: parsed.message };
+
+  try {
+    const res = await updateRecurringRule(id.data, parsed.rule);
+    if (!res.ok) {
+      const messages = {
+        NOT_FOUND: BN.auth.genericError,
+        INVALID_REFS: BN.recurring.invalidRefs,
+        DATE_ALREADY_PROCESSED: BN.recurring.dateAlreadyProcessed,
+      };
+      return { status: "error", message: messages[res.reason] };
+    }
+    revalidatePath("/recurring");
+    revalidatePath("/dashboard");
+    return { status: "success", message: BN.recurring.updatedRule };
+  } catch {
+    return { status: "error", message: BN.auth.genericError };
+  }
+}
+
+export async function deleteRecurringRuleAction(
+  ruleId: string,
+): Promise<ActionResult> {
+  const id = z.string().uuid().safeParse(ruleId);
+  if (!id.success) return { status: "error", message: BN.auth.genericError };
+
+  try {
+    const res = await deleteRecurringRule(id.data);
+    if (!res.ok) return { status: "error", message: BN.auth.genericError };
+    revalidatePath("/recurring");
+    revalidatePath("/dashboard");
+    return { status: "success" };
   } catch {
     return { status: "error", message: BN.auth.genericError };
   }

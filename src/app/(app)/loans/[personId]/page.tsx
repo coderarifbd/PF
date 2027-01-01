@@ -16,6 +16,10 @@ import {
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { CreateLoanForm } from "@/components/loans/create-loan-form";
+import {
+  LoanActions,
+  PersonActions,
+} from "@/components/loans/loan-record-actions";
 import { RepaymentForm } from "@/components/loans/repayment-form";
 import { formatMoney } from "@/domain/format";
 import { formatDhakaDate, getDhakaDateString } from "@/domain/timezone";
@@ -73,6 +77,15 @@ export default async function PersonLedgerPage({
         </div>
       </div>
 
+      <PersonActions
+        person={{
+          id: ledger.person.id,
+          name: ledger.person.name,
+          phone: ledger.person.phone,
+          note: ledger.person.note,
+        }}
+      />
+
       {/* Person Summary */}
       <div className="grid gap-3 sm:grid-cols-2">
         <Card>
@@ -102,7 +115,7 @@ export default async function PersonLedgerPage({
       {/* Loans List with Repayment Forms */}
       <div className="space-y-3">
         {ledger.loans.map((loan) => {
-          const isOpen = loan.status === "open" && loan.remainingMinor > 0;
+          const isOpen = loan.status === "open";
           return (
             <Card key={loan.id}>
               <CardHeader className="pb-3">
@@ -198,6 +211,16 @@ export default async function PersonLedgerPage({
                     digitStyle={digitStyle}
                   />
                 ) : null}
+
+                <LoanActions
+                  loan={{
+                    id: loan.id,
+                    principalMinor: loan.principalMinor,
+                    currency: loan.currency,
+                    dueDate: loan.dueDate,
+                    note: loan.note,
+                  }}
+                />
               </CardContent>
             </Card>
           );

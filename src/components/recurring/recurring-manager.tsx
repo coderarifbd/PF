@@ -4,14 +4,17 @@ import { useActionState, useState, useTransition } from "react";
 import { Check, Pause, Play, SkipForward } from "lucide-react";
 import {
   createRecurringRuleAction,
+  deleteRecurringRuleAction,
   processRecurringDueAction,
   toggleRecurringActiveAction,
+  updateRecurringRuleAction,
 } from "@/actions/recurring";
 import type { ActionResult } from "@/actions/accounts";
 import type { RecurringRuleView } from "@/dal/recurring";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RecordActions } from "@/components/ui/record-actions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { formatMoney, type DigitStyle } from "@/domain/format";
 import { formatDhakaDate } from "@/domain/timezone";
@@ -115,22 +118,193 @@ function DueItemRow({
   );
 }
 
+interface RuleFormOptions {
+  accounts: Array<{ id: string; name: string; currency: string }>;
+  categories: Array<{ id: string; name: string; kind: "income" | "expense" }>;
+  defaultDate: string;
+}
+
+function RuleFields({
+  idPrefix,
+  accounts,
+  categories,
+  defaultDate,
+  rule,
+}: RuleFormOptions & { idPrefix: string; rule?: RecurringRuleView }) {
+  const [selectedType, setSelectedType] = useState<
+    "expense" | "income" | "transfer"
+  >(rule?.type ?? "expense");
+
+  // Archived accounts and categories are not in the lists, but the rule's own
+  // ones must stay selected when editing.
+  const accountOptions = [...accounts];
+  const categoryOptions = categories.filter((c) => c.kind === selectedType);
+  if (rule) {
+    const keepAccount = (id: string | null, name: string | null) => {
+      if (id && !accountOptions.some((a) => a.id === id)) {
+        accountOptions.push({ id, name: name ?? "", currency: rule.currency });
+      }
+    };
+    keepAccount(rule.accountId, rule.accountName);
+    keepAccount(rule.toAccountId, rule.toAccountName);
+    if (
+      rule.categoryId &&
+      rule.type !== "transfer" &&
+      rule.type === selectedType &&
+      !categoryOptions.some((c) => c.id === rule.categoryId)
+    ) {
+      categoryOptions.push({
+        id: rule.categoryId,
+        name: rule.categoryName ?? "",
+        kind: rule.type,
+      });
+    }
+  }
+
+  return (
+    <>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-title`}>{BN.recurring.titleLabel}</Label>
+        <Input
+          id={`${idPrefix}-title`}
+          name="title"
+          defaultValue={rule?.title}
+          required
+          placeholder={BN.recurring.titlePlaceholder}
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-type`}>ধরন</Label>
+        <select
+          id={`${idPrefix}-type`}
+          name="type"
+          value={selectedType}
+          onChange={(e) =>
+            setSelectedType(
+              e.target.value as "expense" | "income" | "transfer",
+            )
+          }
+          className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
+        >
+          <option value="expense">{BN.transactions.typeExpense}</option>
+          <option value="income">{BN.transactions.typeIncome}</option>
+          <option value="transfer">
+            {BN.transactions.typeTransfer}
+          </option>
+        </select>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-amount`}>{BN.transactions.amountLabel}</Label>
+        <Input
+          id={`${idPrefix}-amount`}
+          name="amount"
+          defaultValue={rule ? (rule.amountMinor / 100).toFixed(2) : undefined}
+          type="text"
+          inputMode="decimal"
+          required
+          placeholder="০.০০"
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-freq`}>{BN.recurring.frequencyLabel}</Label>
+        <select
+          id={`${idPrefix}-freq`}
+          name="frequency"
+          defaultValue={rule?.frequency ?? "monthly"}
+          className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
+        >
+          <option value="monthly">{BN.recurring.freqMonthly}</option>
+          <option value="weekly">{BN.recurring.freqWeekly}</option>
+          <option value="daily">{BN.recurring.freqDaily}</option>
+          <option value="yearly">{BN.recurring.freqYearly}</option>
+        </select>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-acc`}>{BN.transactions.accountLabel}</Label>
+        <select
+          id={`${idPrefix}-acc`}
+          name="accountId"
+          defaultValue={rule?.accountId}
+          required
+          className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
+        >
+          {accountOptions.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.name} ({a.currency})
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {selectedType === "transfer" ? (
+        <div className="space-y-1.5">
+          <Label htmlFor={`${idPrefix}-to-acc`}>
+            {BN.transactions.toAccountLabel}
+          </Label>
+          <select
+            id={`${idPrefix}-to-acc`}
+            name="toAccountId"
+            defaultValue={rule?.toAccountId ?? undefined}
+            required
+            className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
+          >
+            {accountOptions.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name} ({a.currency})
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : (
+        <div className="space-y-1.5">
+          <Label htmlFor={`${idPrefix}-cat`}>
+            {BN.transactions.categoryLabel}
+          </Label>
+          <select
+            id={`${idPrefix}-cat`}
+            name="categoryId"
+            key={selectedType}
+            defaultValue={rule?.type === selectedType ? (rule.categoryId ?? "") : ""}
+            className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
+          >
+            <option value="">{BN.transactions.categoryNone}</option>
+            {categoryOptions.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-date`}>{BN.recurring.nextDueLabel}</Label>
+        <Input
+          id={`${idPrefix}-date`}
+          name="nextDueDate"
+          type="date"
+          defaultValue={rule?.nextDueDate ?? defaultDate}
+          required
+        />
+      </div>
+    </>
+  );
+}
+
 export function RecurringManager({
   rules,
   accounts,
   categories,
   defaultDate,
   digitStyle,
-}: {
+}: RuleFormOptions & {
   rules: RecurringRuleView[];
-  accounts: Array<{ id: string; name: string; currency: string }>;
-  categories: Array<{ id: string; name: string; kind: "income" | "expense" }>;
-  defaultDate: string;
   digitStyle: DigitStyle;
 }) {
-  const [selectedType, setSelectedType] = useState<
-    "expense" | "income" | "transfer"
-  >("expense");
   const [createState, createAction, isCreating] = useActionState(
     createRecurringRuleAction,
     initialState,
@@ -138,7 +312,6 @@ export function RecurringManager({
   const [isToggling, startToggle] = useTransition();
 
   const dueRules = rules.filter((r) => r.isDue);
-  const filteredCats = categories.filter((c) => c.kind === selectedType);
 
   return (
     <div className="space-y-6">
@@ -156,7 +329,11 @@ export function RecurringManager({
             </p>
           ) : (
             dueRules.map((rule) => (
-              <DueItemRow key={rule.id} rule={rule} digitStyle={digitStyle} />
+              <DueItemRow
+                key={`${rule.id}-${rule.nextDueDate}-${rule.amountMinor}`}
+                rule={rule}
+                digitStyle={digitStyle}
+              />
             ))
           )}
         </CardContent>
@@ -219,6 +396,21 @@ export function RecurringManager({
                       )}
                     </Button>
                   </div>
+                  <RecordActions
+                    label={r.title}
+                    onSave={updateRecurringRuleAction}
+                    onDelete={() => deleteRecurringRuleAction(r.id)}
+                    confirmDelete={BN.recurring.confirmDelete}
+                  >
+                    <input type="hidden" name="ruleId" value={r.id} />
+                    <RuleFields
+                      idPrefix={`rec-${r.id}`}
+                      accounts={accounts}
+                      categories={categories}
+                      defaultDate={defaultDate}
+                      rule={r}
+                    />
+                  </RecordActions>
                 </div>
               ))}
             </div>
@@ -234,129 +426,12 @@ export function RecurringManager({
         <CardContent>
           <form action={createAction} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="rec-title">{BN.recurring.titleLabel}</Label>
-                <Input
-                  id="rec-title"
-                  name="title"
-                  required
-                  placeholder={BN.recurring.titlePlaceholder}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="rec-type">ধরন</Label>
-                <select
-                  id="rec-type"
-                  name="type"
-                  value={selectedType}
-                  onChange={(e) =>
-                    setSelectedType(
-                      e.target.value as "expense" | "income" | "transfer",
-                    )
-                  }
-                  className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
-                >
-                  <option value="expense">{BN.transactions.typeExpense}</option>
-                  <option value="income">{BN.transactions.typeIncome}</option>
-                  <option value="transfer">
-                    {BN.transactions.typeTransfer}
-                  </option>
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="rec-amount">{BN.transactions.amountLabel}</Label>
-                <Input
-                  id="rec-amount"
-                  name="amount"
-                  type="text"
-                  inputMode="decimal"
-                  required
-                  placeholder="০.০০"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="rec-freq">{BN.recurring.frequencyLabel}</Label>
-                <select
-                  id="rec-freq"
-                  name="frequency"
-                  defaultValue="monthly"
-                  className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
-                >
-                  <option value="monthly">{BN.recurring.freqMonthly}</option>
-                  <option value="weekly">{BN.recurring.freqWeekly}</option>
-                  <option value="daily">{BN.recurring.freqDaily}</option>
-                  <option value="yearly">{BN.recurring.freqYearly}</option>
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="rec-acc">{BN.transactions.accountLabel}</Label>
-                <select
-                  id="rec-acc"
-                  name="accountId"
-                  required
-                  className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({a.currency})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {selectedType === "transfer" ? (
-                <div className="space-y-1.5">
-                  <Label htmlFor="rec-to-acc">
-                    {BN.transactions.toAccountLabel}
-                  </Label>
-                  <select
-                    id="rec-to-acc"
-                    name="toAccountId"
-                    required
-                    className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
-                  >
-                    {accounts.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.name} ({a.currency})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  <Label htmlFor="rec-cat">
-                    {BN.transactions.categoryLabel}
-                  </Label>
-                  <select
-                    id="rec-cat"
-                    name="categoryId"
-                    defaultValue=""
-                    className="flex min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground"
-                  >
-                    <option value="">{BN.transactions.categoryNone}</option>
-                    {filteredCats.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="space-y-1.5">
-                <Label htmlFor="rec-date">{BN.recurring.nextDueLabel}</Label>
-                <Input
-                  id="rec-date"
-                  name="nextDueDate"
-                  type="date"
-                  defaultValue={defaultDate}
-                  required
-                />
-              </div>
+              <RuleFields
+                idPrefix="rec"
+                accounts={accounts}
+                categories={categories}
+                defaultDate={defaultDate}
+              />
             </div>
 
             {createState.status === "error" && createState.message ? (

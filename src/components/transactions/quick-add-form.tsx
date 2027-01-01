@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useState, useTransition, type ChangeEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Delete } from "lucide-react";
+import { Camera, Delete, X } from "lucide-react";
 import {
   createTransactionAction,
   type TxActionResult,
@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { BN } from "@/i18n/bn";
 import { toBanglaDigits, type CurrencyCode, type DigitStyle } from "@/domain/format";
+import { USER_LIMITS } from "@/domain/limits";
 import { RATE_SCALE } from "@/domain/money";
 import { cn } from "@/lib/utils";
 
@@ -44,6 +45,26 @@ function makeIdempotencyKey(): string {
     return crypto.randomUUID();
   }
   return `tx-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Returns an error message, or null when the receipt was stored. */
+async function uploadReceipt(
+  transactionId: string,
+  file: File,
+): Promise<string | null> {
+  try {
+    const fd = new FormData();
+    fd.set("transactionId", transactionId);
+    fd.set("file", file);
+    const res = await fetch("/api/receipts", { method: "POST", body: fd });
+    if (res.ok) return null;
+    const body = (await res.json().catch(() => null)) as {
+      error?: string;
+    } | null;
+    return body?.error ?? BN.auth.genericError;
+  } catch {
+    return BN.auth.genericError;
+  }
 }
 
 const KEYPAD_KEYS = [
@@ -109,6 +130,13 @@ export function QuickAddForm({
   const [tags, setTags] = useState(initial?.tags ?? "");
   const [idempotencyKey, setIdempotencyKey] = useState(makeIdempotencyKey);
   const [result, setResult] = useState<TxActionResult>({ status: "idle" });
+  const [receipt, setReceipt] = useState<File | null>(null);
+  const [receiptError, setReceiptError] = useState<string | null>(null);
+  // Set when the transaction was saved but its receipt was not uploaded.
+  const [pendingReceipt, setPendingReceipt] = useState<{
+    transactionId: string;
+    addAnother: boolean;
+  } | null>(null);
 
   const selectedAccount = accounts.find((a) => a.id === accountId);
   const selectedToAccount = accounts.find((a) => a.id === toAccountId);
@@ -156,6 +184,54 @@ export function QuickAddForm({
     });
   }
 
+  function handleReceiptChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const allowed: readonly string[] = USER_LIMITS.allowedReceiptMimeTypes;
+    if (!allowed.includes(file.type)) {
+      setReceiptError(BN.transactions.receiptInvalidType);
+      return;
+    }
+    if (file.size > USER_LIMITS.maxReceiptFileSizeBytes) {
+      setReceiptError(BN.transactions.receiptTooLarge);
+      return;
+    }
+    setReceiptError(null);
+    setReceipt(file);
+  }
+
+  function finishSave(addAnother: boolean) {
+    setPendingReceipt(null);
+    setReceipt(null);
+    setReceiptError(null);
+    if (addAnother) {
+      setAmount("");
+      setReceivedAmount("");
+      setFee("");
+      setNote("");
+      setTags("");
+      setIdempotencyKey(makeIdempotencyKey());
+    } else {
+      router.push("/transactions");
+      router.refresh();
+    }
+  }
+
+  async function uploadThenFinish(
+    transactionId: string,
+    file: File,
+    addAnother: boolean,
+  ) {
+    const error = await uploadReceipt(transactionId, file);
+    if (error) {
+      setReceiptError(error);
+      setPendingReceipt({ transactionId, addAnother });
+    } else {
+      finishSave(addAnother);
+    }
+  }
+
   function submitForm(addAnother: boolean) {
     setResult({ status: "idle" });
     const fd = new FormData();
@@ -177,16 +253,10 @@ export function QuickAddForm({
         const res = await createTransactionAction({ status: "idle" }, fd);
         setResult(res);
         if (res.status === "success") {
-          if (addAnother) {
-            setAmount("");
-            setReceivedAmount("");
-            setFee("");
-            setNote("");
-            setTags("");
-            setIdempotencyKey(makeIdempotencyKey());
+          if (mode !== "transfer" && receipt && res.transactionId) {
+            await uploadThenFinish(res.transactionId, receipt, addAnother);
           } else {
-            router.push("/transactions");
-            router.refresh();
+            finishSave(addAnother);
           }
         }
       } catch {
@@ -194,6 +264,52 @@ export function QuickAddForm({
         setResult({ status: "error", message: BN.auth.genericError });
       }
     });
+  }
+
+  // The transaction is already saved here, so the form must not be sent again.
+  if (pendingReceipt && receipt) {
+    return (
+      <div className="space-y-4 rounded-xl border border-border bg-card p-4">
+        <div role="alert" className="space-y-1 text-sm">
+          <p className="font-semibold text-foreground">
+            {BN.transactions.receiptUploadFailed}
+          </p>
+          {receiptError ? (
+            <p className="text-destructive">{receiptError}</p>
+          ) : null}
+          <p className="truncate text-xs text-muted-foreground">
+            {receipt.name}
+          </p>
+        </div>
+        <div className="flex flex-col gap-2.5 sm:flex-row">
+          <Button
+            type="button"
+            className="flex-1"
+            disabled={isPending}
+            onClick={() =>
+              startTransition(() =>
+                uploadThenFinish(
+                  pendingReceipt.transactionId,
+                  receipt,
+                  pendingReceipt.addAnother,
+                ),
+              )
+            }
+          >
+            {isPending ? BN.app.loading : BN.transactions.receiptRetry}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            className="flex-1"
+            disabled={isPending}
+            onClick={() => finishSave(pendingReceipt.addAnother)}
+          >
+            {BN.transactions.receiptSkip}
+          </Button>
+        </div>
+      </div>
+    );
   }
 
   const currencySymbol = selectedAccount?.currency === "USD" ? "$" : "৳";
@@ -469,6 +585,52 @@ export function QuickAddForm({
           </div>
         ) : null}
       </div>
+
+      {/* Receipt */}
+      {mode !== "transfer" ? (
+        <div className="space-y-1.5">
+          <Label htmlFor="tx-receipt">{BN.transactions.receiptLabel}</Label>
+          <div className="flex min-h-[44px] items-center gap-2 rounded-lg border border-dashed border-border bg-card focus-within:ring-2 focus-within:ring-ring">
+            <label
+              htmlFor="tx-receipt"
+              className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer items-center gap-2 px-3 text-sm text-foreground"
+            >
+              <Camera
+                className="h-5 w-5 shrink-0 text-primary"
+                aria-hidden="true"
+              />
+              <span className="truncate">
+                {receipt ? receipt.name : BN.transactions.receiptPick}
+              </span>
+            </label>
+            <input
+              id="tx-receipt"
+              type="file"
+              accept={USER_LIMITS.allowedReceiptMimeTypes.join(",")}
+              className="sr-only"
+              disabled={isPending}
+              onChange={handleReceiptChange}
+            />
+            {receipt ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={isPending}
+                aria-label={BN.transactions.receiptRemove}
+                onClick={() => setReceipt(null)}
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </Button>
+            ) : null}
+          </div>
+          {receiptError ? (
+            <p role="alert" className="text-xs text-destructive">
+              {receiptError}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Feedback */}
       {result.status === "error" && result.message ? (

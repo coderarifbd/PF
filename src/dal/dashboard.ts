@@ -183,7 +183,7 @@ export async function getDashboardData(
     catExpRows,
     trendRows,
     budgetRows,
-    openLoans,
+    loanRows,
     upcomingRows,
     latestRows,
   ] = await Promise.all([
@@ -315,7 +315,7 @@ export async function getDashboardData(
               eq(transactions.loanId, loans.id),
             ),
           )
-          .where(and(eq(loans.userId, userId), eq(loans.status, "open")))
+          .where(eq(loans.userId, userId))
           .groupBy(loans.id),
       user,
     ),
@@ -461,7 +461,7 @@ export async function getDashboardData(
   let payablesBaseMinor = 0;
   let overdueCount = 0;
 
-  for (const r of openLoans) {
+  for (const r of loanRows) {
     const remaining = Math.max(0, r.loan.principalMinor - Number(r.repaidSum));
     if (remaining <= 0) continue;
 

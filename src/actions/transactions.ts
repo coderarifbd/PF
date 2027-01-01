@@ -268,7 +268,15 @@ export async function restoreTransactionAction(
   try {
     const res = await restoreTransaction(id.data);
     if (!res.ok) {
-      return { status: "error", message: BN.transactions.notFound };
+      return {
+        status: "error",
+        message:
+          res.reason === "LOAN_DELETED"
+            ? BN.transactions.restoreLoanDeleted
+            : res.reason === "LOAN_OVERPAID"
+              ? BN.transactions.restoreLoanOverpaid
+              : BN.transactions.notFound,
+      };
     }
     revalidatePath("/transactions");
     revalidatePath("/transactions/trash");

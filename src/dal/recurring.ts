@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import {
   accounts,
   auditLog,
@@ -12,7 +12,11 @@ import {
 import type { CurrencyCode } from "@/domain/format";
 import { convertToBaseMinor, RATE_SCALE } from "@/domain/money";
 import { getDhakaDateString } from "@/domain/timezone";
-import { withUserDb, type AuthenticatedUser } from "./context";
+import {
+  withUserDb,
+  type AuthenticatedUser,
+  type UserScopedTx,
+} from "./context";
 
 export type RecurringRuleRecord = typeof recurringRules.$inferSelect;
 
@@ -85,6 +89,73 @@ export async function listRecurringRules(
   }, user);
 }
 
+interface RuleRefsInput {
+  type: "income" | "expense" | "transfer";
+  accountId: string;
+  toAccountId?: string | null;
+  categoryId?: string | null;
+}
+
+/** Checks that a rule's accounts and category belong to the user and fit its type. */
+async function resolveRuleRefs(
+  tx: UserScopedTx,
+  userId: string,
+  input: RuleRefsInput,
+) {
+  const acc = (
+    await tx
+      .select()
+      .from(accounts)
+      .where(
+        and(eq(accounts.userId, userId), eq(accounts.id, input.accountId)),
+      )
+      .limit(1)
+  )[0];
+  if (!acc) return null;
+
+  let validToAccountId: string | null = null;
+  if (input.type === "transfer") {
+    if (!input.toAccountId || input.toAccountId === input.accountId) {
+      return null;
+    }
+    const toAcc = (
+      await tx
+        .select()
+        .from(accounts)
+        .where(
+          and(
+            eq(accounts.userId, userId),
+            eq(accounts.id, input.toAccountId),
+          ),
+        )
+        .limit(1)
+    )[0];
+    if (!toAcc || toAcc.currency !== acc.currency) return null;
+    validToAccountId = toAcc.id;
+  }
+
+  let validCategoryId: string | null = null;
+  if (input.type !== "transfer" && input.categoryId) {
+    const cat = (
+      await tx
+        .select()
+        .from(categories)
+        .where(
+          and(
+            eq(categories.userId, userId),
+            eq(categories.id, input.categoryId),
+            eq(categories.kind, input.type),
+          ),
+        )
+        .limit(1)
+    )[0];
+    if (!cat) return null;
+    validCategoryId = cat.id;
+  }
+
+  return { acc, validToAccountId, validCategoryId };
+}
+
 export async function createRecurringRule(
   input: {
     title: string;
@@ -104,56 +175,9 @@ export async function createRecurringRule(
   }
 
   return withUserDb(async (tx, userId) => {
-    const acc = (
-      await tx
-        .select()
-        .from(accounts)
-        .where(
-          and(eq(accounts.userId, userId), eq(accounts.id, input.accountId)),
-        )
-        .limit(1)
-    )[0];
-    if (!acc) return { ok: false };
-
-    let validToAccountId: string | null = null;
-    if (input.type === "transfer") {
-      if (!input.toAccountId || input.toAccountId === input.accountId) {
-        return { ok: false };
-      }
-      const toAcc = (
-        await tx
-          .select()
-          .from(accounts)
-          .where(
-            and(
-              eq(accounts.userId, userId),
-              eq(accounts.id, input.toAccountId),
-            ),
-          )
-          .limit(1)
-      )[0];
-      if (!toAcc || toAcc.currency !== acc.currency) return { ok: false };
-      validToAccountId = toAcc.id;
-    }
-
-    let validCategoryId: string | null = null;
-    if (input.type !== "transfer" && input.categoryId) {
-      const cat = (
-        await tx
-          .select()
-          .from(categories)
-          .where(
-            and(
-              eq(categories.userId, userId),
-              eq(categories.id, input.categoryId),
-              eq(categories.kind, input.type),
-            ),
-          )
-          .limit(1)
-      )[0];
-      if (!cat) return { ok: false };
-      validCategoryId = cat.id;
-    }
+    const refs = await resolveRuleRefs(tx, userId, input);
+    if (!refs) return { ok: false };
+    const { acc, validToAccountId, validCategoryId } = refs;
 
     const dayOfMonth =
       input.frequency === "monthly"
@@ -369,5 +393,120 @@ export async function toggleRecurringRuleActive(
       )
       .returning();
     return { ok: updated.length > 0 };
+  }, user);
+}
+
+export async function updateRecurringRule(
+  ruleId: string,
+  input: RuleRefsInput & {
+    title: string;
+    amountMinor: number;
+    frequency: "daily" | "weekly" | "monthly" | "yearly";
+    nextDueDate: string;
+  },
+  user?: AuthenticatedUser,
+): Promise<
+  | { ok: true }
+  | { ok: false; reason: "NOT_FOUND" | "INVALID_REFS" | "DATE_ALREADY_PROCESSED" }
+> {
+  if (!Number.isSafeInteger(input.amountMinor) || input.amountMinor <= 0) {
+    throw new Error("Recurring amount must be positive.");
+  }
+
+  return withUserDb(async (tx, userId) => {
+    const where = and(
+      eq(recurringRules.userId, userId),
+      eq(recurringRules.id, ruleId),
+    );
+    const existing = (
+      await tx.select().from(recurringRules).where(where).limit(1).for("update")
+    )[0];
+    if (!existing) return { ok: false, reason: "NOT_FOUND" };
+
+    const refs = await resolveRuleRefs(tx, userId, input);
+    if (!refs) return { ok: false, reason: "INVALID_REFS" };
+
+    const dateChanged = input.nextDueDate !== existing.nextDueDate;
+    if (dateChanged) {
+      // Going back to a processed date would leave the rule stuck on it.
+      const last = (
+        await tx
+          .select({ dueDate: recurringOccurrences.dueDate })
+          .from(recurringOccurrences)
+          .where(
+            and(
+              eq(recurringOccurrences.userId, userId),
+              eq(recurringOccurrences.ruleId, ruleId),
+            ),
+          )
+          .orderBy(desc(recurringOccurrences.dueDate))
+          .limit(1)
+      )[0];
+      if (last && input.nextDueDate <= last.dueDate) {
+        return { ok: false, reason: "DATE_ALREADY_PROCESSED" };
+      }
+    }
+
+    // Keep the original day (e.g. 31) unless the schedule itself was changed.
+    let dayOfMonth: number | null = null;
+    if (input.frequency === "monthly") {
+      dayOfMonth =
+        !dateChanged && existing.frequency === "monthly"
+          ? existing.dayOfMonth
+          : Number(input.nextDueDate.split("-")[2]);
+    }
+
+    const [updated] = await tx
+      .update(recurringRules)
+      .set({
+        title: input.title.trim(),
+        type: input.type,
+        accountId: refs.acc.id,
+        toAccountId: refs.validToAccountId,
+        categoryId: refs.validCategoryId,
+        amountMinor: input.amountMinor,
+        currency: refs.acc.currency,
+        frequency: input.frequency,
+        dayOfMonth,
+        nextDueDate: input.nextDueDate,
+        updatedAt: new Date(),
+      })
+      .where(where)
+      .returning();
+    await tx.insert(auditLog).values({
+      userId,
+      entityType: "recurring_rule",
+      entityId: existing.id,
+      action: "update",
+      beforeJson: existing,
+      afterJson: updated,
+    });
+    return { ok: true };
+  }, user);
+}
+
+/** Deletes a rule. Transactions already confirmed from it are kept. */
+export async function deleteRecurringRule(
+  ruleId: string,
+  user?: AuthenticatedUser,
+): Promise<{ ok: boolean }> {
+  return withUserDb(async (tx, userId) => {
+    const [deleted] = await tx
+      .delete(recurringRules)
+      .where(
+        and(eq(recurringRules.userId, userId), eq(recurringRules.id, ruleId)),
+      )
+      .returning();
+    if (!deleted) return { ok: false };
+
+    await tx.insert(auditLog).values({
+      userId,
+      entityType: "recurring_rule",
+      entityId: deleted.id,
+      action: "hard_delete",
+      beforeJson: deleted,
+      afterJson: null,
+    });
+    return { ok: true };
   }, user);
 }

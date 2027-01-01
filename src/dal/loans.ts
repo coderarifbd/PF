@@ -61,6 +61,14 @@ export interface PersonLedgerData {
   payableBaseMinor: number;
 }
 
+/**
+ * A loan is open exactly while principal remains. Read this, not loans.status:
+ * deleting or restoring a repayment changes what remains but not that column.
+ */
+function deriveLoanStatus(remainingMinor: number): LoanRecord["status"] {
+  return remainingMinor > 0 ? "open" : "settled";
+}
+
 async function getUserCurrencySettings(tx: UserScopedTx, userId: string) {
   const rows = await tx
     .select()
@@ -167,7 +175,7 @@ export async function getLoansOverview(
       )
       .where(eq(loans.userId, userId))
       .groupBy(loans.id, people.name)
-      .orderBy(asc(loans.status), asc(loans.dueDate), desc(loans.createdAt));
+      .orderBy(asc(loans.dueDate), desc(loans.createdAt));
 
     const summaryByPerson = new Map<
       string,
@@ -187,11 +195,10 @@ export async function getLoansOverview(
       const repaidMinor = Number(row.repaidSum);
       const remainingMinor = Math.max(0, row.loan.principalMinor - repaidMinor);
       const isOverdue =
-        row.loan.status === "open" &&
         remainingMinor > 0 &&
         Boolean(row.loan.dueDate && row.loan.dueDate < todayDhaka);
 
-      if (row.loan.status === "open" && remainingMinor > 0) {
+      if (remainingMinor > 0) {
         const { baseAmountMinor } = convertToMain(
           remainingMinor,
           row.loan.currency,
@@ -219,6 +226,7 @@ export async function getLoansOverview(
           entry.overdueCount += 1;
           overdueLoans.push({
             ...row.loan,
+            status: deriveLoanStatus(remainingMinor),
             personName: row.personName,
             repaidMinor,
             remainingMinor,
@@ -288,7 +296,7 @@ export async function getPersonLedger(
       )
       .where(and(eq(loans.userId, userId), eq(loans.personId, person.id)))
       .groupBy(loans.id)
-      .orderBy(asc(loans.status), desc(loans.createdAt));
+      .orderBy(desc(loans.createdAt));
 
     let receivableBaseMinor = 0;
     let payableBaseMinor = 0;
@@ -297,11 +305,10 @@ export async function getPersonLedger(
       const repaidMinor = Number(row.repaidSum);
       const remainingMinor = Math.max(0, row.loan.principalMinor - repaidMinor);
       const isOverdue =
-        row.loan.status === "open" &&
         remainingMinor > 0 &&
         Boolean(row.loan.dueDate && row.loan.dueDate < todayDhaka);
 
-      if (row.loan.status === "open" && remainingMinor > 0) {
+      if (remainingMinor > 0) {
         const { baseAmountMinor } = convertToMain(
           remainingMinor,
           row.loan.currency,
@@ -317,12 +324,17 @@ export async function getPersonLedger(
 
       return {
         ...row.loan,
+        status: deriveLoanStatus(remainingMinor),
         personName: person.name,
         repaidMinor,
         remainingMinor,
         isOverdue,
       };
     });
+    // Open loans first; the sort is stable, so newest stays first within each group.
+    personLoans.sort(
+      (a, b) => Number(a.status === "settled") - Number(b.status === "settled"),
+    );
 
     const txRows = await tx
       .select({
@@ -731,5 +743,263 @@ export async function recordLoanRepayment(
       remainingAfterMinor: validation.remainingAfterMinor,
       settled,
     };
+  }, user);
+}
+
+export async function updatePerson(
+  personId: string,
+  input: { name: string; phone?: string; note?: string },
+  user?: AuthenticatedUser,
+): Promise<{ ok: boolean }> {
+  return withUserDb(async (tx, userId) => {
+    const where = and(eq(people.userId, userId), eq(people.id, personId));
+    const existing = (await tx.select().from(people).where(where).limit(1))[0];
+    if (!existing) return { ok: false };
+
+    const [updated] = await tx
+      .update(people)
+      .set({
+        name: input.name.trim(),
+        phone: input.phone?.trim() || null,
+        note: input.note?.trim() || null,
+        updatedAt: new Date(),
+      })
+      .where(where)
+      .returning();
+
+    await tx.insert(auditLog).values({
+      userId,
+      entityType: "person",
+      entityId: existing.id,
+      action: "update",
+      beforeJson: existing,
+      afterJson: updated,
+    });
+    return { ok: true };
+  }, user);
+}
+
+/**
+ * Deletes a person who has no loans and no live transactions.
+ * Trashed transactions are kept but detached from the person.
+ */
+export async function deletePerson(
+  personId: string,
+  user?: AuthenticatedUser,
+): Promise<{ ok: true } | { ok: false; reason: "NOT_FOUND" | "IN_USE" }> {
+  return withUserDb(async (tx, userId) => {
+    const where = and(eq(people.userId, userId), eq(people.id, personId));
+    const existing = (
+      await tx.select().from(people).where(where).limit(1).for("update")
+    )[0];
+    if (!existing) return { ok: false, reason: "NOT_FOUND" };
+
+    const loanRow = await tx
+      .select({ id: loans.id })
+      .from(loans)
+      .where(and(eq(loans.userId, userId), eq(loans.personId, personId)))
+      .limit(1);
+    const liveTx = await tx
+      .select({ id: transactions.id })
+      .from(transactions)
+      .where(
+        and(
+          eq(transactions.userId, userId),
+          eq(transactions.personId, personId),
+          isNull(transactions.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (loanRow[0] || liveTx[0]) return { ok: false, reason: "IN_USE" };
+
+    await tx
+      .update(transactions)
+      .set({ personId: null, updatedAt: new Date() })
+      .where(
+        and(
+          eq(transactions.userId, userId),
+          eq(transactions.personId, personId),
+        ),
+      );
+    await tx.delete(people).where(where);
+
+    await tx.insert(auditLog).values({
+      userId,
+      entityType: "person",
+      entityId: existing.id,
+      action: "hard_delete",
+      beforeJson: existing,
+      afterJson: null,
+    });
+    return { ok: true };
+  }, user);
+}
+
+/**
+ * Corrects a loan's principal, due date and note. The linked opening
+ * transaction follows the new principal at its ORIGINAL exchange rate.
+ */
+export async function updateLoan(
+  input: {
+    loanId: string;
+    principalMinor: number;
+    dueDate?: string | null;
+    note?: string;
+  },
+  user?: AuthenticatedUser,
+): Promise<
+  | { ok: true; personId: string }
+  | { ok: false; reason: "NOT_FOUND" }
+  | {
+      ok: false;
+      reason: "BELOW_REPAID";
+      repaidMinor: number;
+      currency: CurrencyCode;
+    }
+> {
+  if (!Number.isSafeInteger(input.principalMinor) || input.principalMinor <= 0) {
+    throw new Error("Principal must be a positive integer.");
+  }
+
+  return withUserDb(async (tx, userId) => {
+    const where = and(eq(loans.userId, userId), eq(loans.id, input.loanId));
+    const existing = (
+      await tx.select().from(loans).where(where).limit(1).for("update")
+    )[0];
+    if (!existing) return { ok: false, reason: "NOT_FOUND" };
+
+    const linked = await tx
+      .select()
+      .from(transactions)
+      .where(
+        and(
+          eq(transactions.userId, userId),
+          eq(transactions.loanId, existing.id),
+        ),
+      );
+    const repaidMinor = linked
+      .filter(
+        (t) =>
+          !t.deletedAt &&
+          (t.type === "loan_repayment_in" || t.type === "loan_repayment_out"),
+      )
+      .reduce((sum, t) => sum + Math.abs(t.signedAmountMinor), 0);
+
+    if (input.principalMinor < repaidMinor) {
+      return {
+        ok: false,
+        reason: "BELOW_REPAID",
+        repaidMinor,
+        currency: existing.currency,
+      };
+    }
+
+    const note = input.note?.trim() || null;
+    const now = new Date();
+    const [updated] = await tx
+      .update(loans)
+      .set({
+        principalMinor: input.principalMinor,
+        dueDate: input.dueDate || null,
+        note,
+        status: repaidMinor >= input.principalMinor ? "settled" : "open",
+        updatedAt: now,
+      })
+      .where(where)
+      .returning();
+    await tx.insert(auditLog).values({
+      userId,
+      entityType: "loan",
+      entityId: existing.id,
+      action: "update",
+      beforeJson: existing,
+      afterJson: updated,
+    });
+
+    // A trashed opening transaction is updated too, so restoring it stays correct.
+    for (const t of linked) {
+      if (t.type !== "loan_given" && t.type !== "loan_taken") continue;
+      const signed =
+        t.type === "loan_given" ? -input.principalMinor : input.principalMinor;
+      const [updatedTx] = await tx
+        .update(transactions)
+        .set({
+          signedAmountMinor: signed,
+          baseAmountMinor: convertToBaseMinor(signed, t.exchangeRateMicros),
+          // Auto-generated notes stay; a removed custom note gets a plain label.
+          note:
+            note ??
+            (t.note && t.note !== existing.note
+              ? t.note
+              : t.type === "loan_given"
+                ? "ধার দেওয়া"
+                : "ধার নেওয়া"),
+          updatedAt: now,
+        })
+        .where(and(eq(transactions.userId, userId), eq(transactions.id, t.id)))
+        .returning();
+      await tx.insert(auditLog).values({
+        userId,
+        entityType: "transaction",
+        entityId: t.id,
+        action: "update",
+        beforeJson: t,
+        afterJson: updatedTx,
+      });
+    }
+
+    return { ok: true, personId: existing.personId };
+  }, user);
+}
+
+/**
+ * Deletes a loan. Its live transactions (principal, repayments, interest) go to
+ * Trash so balances return to what they were without the loan. They are detached
+ * from the loan; restoreTransaction refuses loan movements without a loan.
+ */
+export async function deleteLoan(
+  loanId: string,
+  user?: AuthenticatedUser,
+): Promise<{ ok: true; personId: string } | { ok: false }> {
+  return withUserDb(async (tx, userId) => {
+    const where = and(eq(loans.userId, userId), eq(loans.id, loanId));
+    const existing = (
+      await tx.select().from(loans).where(where).limit(1).for("update")
+    )[0];
+    if (!existing) return { ok: false };
+
+    const linked = await tx
+      .select()
+      .from(transactions)
+      .where(
+        and(eq(transactions.userId, userId), eq(transactions.loanId, loanId)),
+      );
+    const now = new Date();
+    for (const t of linked) {
+      const [updatedTx] = await tx
+        .update(transactions)
+        .set({ loanId: null, deletedAt: t.deletedAt ?? now, updatedAt: now })
+        .where(and(eq(transactions.userId, userId), eq(transactions.id, t.id)))
+        .returning();
+      await tx.insert(auditLog).values({
+        userId,
+        entityType: "transaction",
+        entityId: t.id,
+        action: t.deletedAt ? "update" : "soft_delete",
+        beforeJson: t,
+        afterJson: updatedTx,
+      });
+    }
+
+    await tx.delete(loans).where(where);
+    await tx.insert(auditLog).values({
+      userId,
+      entityType: "loan",
+      entityId: existing.id,
+      action: "hard_delete",
+      beforeJson: existing,
+      afterJson: null,
+    });
+    return { ok: true, personId: existing.personId };
   }, user);
 }

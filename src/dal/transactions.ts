@@ -1,9 +1,11 @@
 import { randomUUID } from "crypto";
-import { and, desc, eq, gte, ilike, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import {
   accounts,
   auditLog,
   categories,
+  loans,
+  recurringOccurrences,
   settings,
   tags,
   transactions,
@@ -949,7 +951,7 @@ export async function softDeleteTransaction(
 export async function restoreTransaction(
   transactionId: string,
   user?: AuthenticatedUser,
-): Promise<{ ok: boolean; restoredIds: string[] }> {
+): Promise<{ ok: boolean; restoredIds: string[]; reason?: "LOAN_DELETED" | "LOAN_OVERPAID" }> {
   return withUserDb(async (tx, userId) => {
     const existing = (
       await tx
@@ -967,6 +969,51 @@ export async function restoreTransaction(
 
     if (!existing) {
       return { ok: false, restoredIds: [] };
+    }
+
+    // The loan itself was deleted: restoring would move money with no loan behind it.
+    if (
+      !existing.loanId &&
+      ["loan_given", "loan_taken", "loan_repayment_in", "loan_repayment_out"]
+        .includes(existing.type)
+    ) {
+      return { ok: false, restoredIds: [], reason: "LOAN_DELETED" };
+    }
+
+    // The loan may have been repaid again since this repayment was deleted.
+    if (
+      existing.loanId &&
+      (existing.type === "loan_repayment_in" ||
+        existing.type === "loan_repayment_out")
+    ) {
+      const loan = (
+        await tx
+          .select({ principalMinor: loans.principalMinor })
+          .from(loans)
+          .where(and(eq(loans.userId, userId), eq(loans.id, existing.loanId)))
+          .limit(1)
+          .for("update")
+      )[0];
+      const repaid = (
+        await tx
+          .select({
+            sum: sql<string>`COALESCE(SUM(ABS(${transactions.signedAmountMinor})), 0)`,
+          })
+          .from(transactions)
+          .where(
+            and(
+              eq(transactions.userId, userId),
+              eq(transactions.loanId, existing.loanId),
+              eq(transactions.type, existing.type),
+              isNull(transactions.deletedAt),
+            ),
+          )
+      )[0];
+      const total =
+        Number(repaid?.sum ?? 0) + Math.abs(existing.signedAmountMinor);
+      if (loan && total > loan.principalMinor) {
+        return { ok: false, restoredIds: [], reason: "LOAN_OVERPAID" };
+      }
     }
 
     const now = new Date();
@@ -1038,6 +1085,22 @@ export async function permanentlyDeleteTransaction(
           eq(transactions.id, existing.id),
           isNotNull(transactions.deletedAt),
         );
+
+    // Detach confirmed recurring items first. The foreign key's SET NULL would
+    // also clear their user_id, which is required, and block the delete.
+    const targetRows = tx
+      .select({ id: transactions.id })
+      .from(transactions)
+      .where(targetCondition);
+    await tx
+      .update(recurringOccurrences)
+      .set({ transactionId: null, updatedAt: new Date() })
+      .where(
+        and(
+          eq(recurringOccurrences.userId, userId),
+          inArray(recurringOccurrences.transactionId, targetRows),
+        ),
+      );
 
     const deletedRows = await tx
       .delete(transactions)
