@@ -7,22 +7,68 @@ import {
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import path from "path";
 
-function isR2Configured(): boolean {
-  return Boolean(
-    process.env.R2_ACCOUNT_ID &&
-      process.env.R2_ACCESS_KEY_ID &&
-      process.env.R2_SECRET_ACCESS_KEY &&
-      process.env.R2_BUCKET_NAME,
-  );
+interface S3StorageConfig {
+  endpoint: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  bucket: string;
 }
 
-function getR2Client(): S3Client {
+function getS3Config(): S3StorageConfig | null {
+  // 1. Generic S3-compatible config (Backblaze B2, Supabase Storage, etc.)
+  const s3Endpoint = process.env.S3_ENDPOINT?.trim();
+  const s3AccessKey = process.env.S3_ACCESS_KEY_ID?.trim();
+  const s3SecretKey = process.env.S3_SECRET_ACCESS_KEY?.trim();
+  const s3Bucket = process.env.S3_BUCKET_NAME?.trim();
+
+  if (s3Endpoint && s3AccessKey && s3SecretKey && s3Bucket) {
+    const normalizedEndpoint = s3Endpoint.startsWith("http")
+      ? s3Endpoint
+      : `https://${s3Endpoint}`;
+    // Auto-extract region from Backblaze B2 endpoint e.g. s3.us-west-004.backblazeb2.com
+    const b2RegionMatch = /s3\.([a-z0-9-]+)\.backblazeb2\.com/i.exec(
+      normalizedEndpoint,
+    );
+    const region =
+      process.env.S3_REGION?.trim() || b2RegionMatch?.[1] || "us-east-1";
+
+    return {
+      endpoint: normalizedEndpoint,
+      region,
+      accessKeyId: s3AccessKey,
+      secretAccessKey: s3SecretKey,
+      bucket: s3Bucket,
+    };
+  }
+
+  // 2. Cloudflare R2 fallback config
+  const r2Account = process.env.R2_ACCOUNT_ID?.trim();
+  const r2AccessKey = process.env.R2_ACCESS_KEY_ID?.trim();
+  const r2SecretKey = process.env.R2_SECRET_ACCESS_KEY?.trim();
+  const r2Bucket = process.env.R2_BUCKET_NAME?.trim();
+
+  if (r2Account && r2AccessKey && r2SecretKey && r2Bucket) {
+    return {
+      endpoint: `https://${r2Account}.r2.cloudflarestorage.com`,
+      region: "auto",
+      accessKeyId: r2AccessKey,
+      secretAccessKey: r2SecretKey,
+      bucket: r2Bucket,
+    };
+  }
+
+  return null;
+}
+
+function getS3Client(cfg: S3StorageConfig): S3Client {
   return new S3Client({
-    region: "auto",
-    endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+    region: cfg.region,
+    endpoint: cfg.endpoint,
+    forcePathStyle: true,
     credentials: {
-      accessKeyId: process.env.R2_ACCESS_KEY_ID!,
-      secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+      accessKeyId: cfg.accessKeyId,
+      secretAccessKey: cfg.secretAccessKey,
     },
   });
 }
@@ -33,19 +79,20 @@ function getLocalFilePath(storageKey: string): string {
 }
 
 /**
- * Saves receipt bytes to private Cloudflare R2 bucket (production)
- * or private local `.local-receipts/` directory (local dev without R2 keys).
+ * Saves receipt bytes to private S3-compatible bucket (Backblaze B2 / Cloudflare R2)
+ * or private local `.local-receipts/` directory in local dev when unconfigured.
  */
 export async function savePrivateReceiptObject(params: {
   storageKey: string;
   body: Buffer;
   mimeType: string;
 }): Promise<void> {
-  if (isR2Configured()) {
-    const client = getR2Client();
+  const cfg = getS3Config();
+  if (cfg) {
+    const client = getS3Client(cfg);
     await client.send(
       new PutObjectCommand({
-        Bucket: process.env.R2_BUCKET_NAME!,
+        Bucket: cfg.bucket,
         Key: params.storageKey,
         Body: params.body,
         ContentType: params.mimeType,
@@ -55,7 +102,9 @@ export async function savePrivateReceiptObject(params: {
   }
 
   if (process.env.NODE_ENV === "production") {
-    throw new Error("Cloudflare R2 storage is required in production.");
+    throw new Error(
+      "Private S3/B2 receipt storage environment variables are required in production.",
+    );
   }
 
   const filePath = getLocalFilePath(params.storageKey);
@@ -66,12 +115,13 @@ export async function savePrivateReceiptObject(params: {
 export async function readPrivateReceiptObject(
   storageKey: string,
 ): Promise<Buffer | null> {
-  if (isR2Configured()) {
+  const cfg = getS3Config();
+  if (cfg) {
     try {
-      const client = getR2Client();
+      const client = getS3Client(cfg);
       const res = await client.send(
         new GetObjectCommand({
-          Bucket: process.env.R2_BUCKET_NAME!,
+          Bucket: cfg.bucket,
           Key: storageKey,
         }),
       );
@@ -93,12 +143,13 @@ export async function readPrivateReceiptObject(
 export async function deletePrivateReceiptObject(
   storageKey: string,
 ): Promise<void> {
-  if (isR2Configured()) {
+  const cfg = getS3Config();
+  if (cfg) {
     try {
-      const client = getR2Client();
+      const client = getS3Client(cfg);
       await client.send(
         new DeleteObjectCommand({
-          Bucket: process.env.R2_BUCKET_NAME!,
+          Bucket: cfg.bucket,
           Key: storageKey,
         }),
       );
