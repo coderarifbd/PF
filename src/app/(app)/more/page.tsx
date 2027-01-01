@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import {
+  Calculator,
   ChevronRight,
   HandCoins,
   PiggyBank,
@@ -60,6 +61,12 @@ export default async function MorePage() {
       title: BN.nav.categories,
       subtitle: BN.categories.subtitle,
       icon: Tags,
+    },
+    {
+      href: "/calculators",
+      title: BN.calculators.title,
+      subtitle: BN.calculators.subtitle,
+      icon: Calculator,
     },
     {
       href: "/transactions/trash",

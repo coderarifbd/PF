@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { requireActiveUser } from "@/dal/context";
 import { getOrCreateUserSettings } from "@/dal/settings";
 import { getDashboardData } from "@/dal/dashboard";
+import { getInsights } from "@/dal/insights";
 import { DashboardView } from "@/components/dashboard/dashboard-view";
 import { BN } from "@/i18n/bn";
 
@@ -21,7 +22,16 @@ export default async function DashboardPage() {
     redirect("/onboarding");
   }
 
-  const dashboardData = await getDashboardData(user);
+  const [dashboardData, insights] = await Promise.all([
+    getDashboardData(user),
+    getInsights(user),
+  ]);
 
-  return <DashboardView userName={user.name} data={dashboardData} />;
+  return (
+    <DashboardView
+      userName={user.name}
+      data={dashboardData}
+      insights={insights}
+    />
+  );
 }

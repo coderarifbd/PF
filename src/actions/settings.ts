@@ -6,6 +6,7 @@ import { revalidatePath } from "next/cache";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { requireActiveUser } from "@/dal/context";
+import { removePushSubscriptions } from "@/dal/push";
 import {
   setHideAmountsPreference,
   updateUserPreferences,
@@ -209,6 +210,12 @@ export async function revokeSessionAction(
 export async function signOutAllDevicesAction(): Promise<void> {
   const user = await requireActiveUser();
   await getDb().delete(sessions).where(eq(sessions.userId, user.id));
+  try {
+    // Signed-out devices must stop receiving reminders too.
+    await removePushSubscriptions(undefined, user);
+  } catch {
+    // Signing out matters more
+  }
   try {
     await getAuth().api.signOut({ headers: await headers() });
   } catch {

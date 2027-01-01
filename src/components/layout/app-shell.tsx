@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import {
   ArrowLeftRight,
   BarChart3,
+  Calculator,
   HandCoins,
   Home,
   LogOut,
@@ -19,12 +20,16 @@ import {
   Wallet,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { DraftOutbox } from "@/components/transactions/draft-outbox";
 import { Button } from "@/components/ui/button";
 import { logoutAction } from "@/actions/auth";
 import { BN } from "@/i18n/bn";
+import { loadDrafts } from "@/lib/drafts";
+import { turnPushOff } from "@/lib/push-client";
 import { cn } from "@/lib/utils";
 
 interface AppShellProps {
+  userId: string;
   userName: string;
   userEmail: string;
   children: ReactNode;
@@ -101,6 +106,12 @@ const DESKTOP_NAV_ITEMS: NavItem[] = [
     available: true,
   },
   {
+    label: BN.calculators.title,
+    href: "/calculators",
+    icon: Calculator,
+    available: true,
+  },
+  {
     label: BN.nav.categories,
     href: "/categories",
     icon: Tags,
@@ -120,10 +131,18 @@ const DESKTOP_NAV_ITEMS: NavItem[] = [
   },
 ];
 
-export function AppShell({ userName, userEmail, children }: AppShellProps) {
+export function AppShell({ userId, userName, userEmail, children }: AppShellProps) {
   const pathname = usePathname();
 
   async function handleLogout() {
+    // Logout clears this device, including drafts that were never sent.
+    if (
+      loadDrafts(userId).length > 0 &&
+      !window.confirm(BN.drafts.confirmLogout)
+    ) {
+      return;
+    }
+    await turnPushOff();
     try {
       window.localStorage.clear();
       window.sessionStorage.clear();
@@ -243,6 +262,7 @@ export function AppShell({ userName, userEmail, children }: AppShellProps) {
         </header>
 
         <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 md:px-8 md:pb-8">
+          <DraftOutbox userId={userId} />
           {children}
         </main>
 

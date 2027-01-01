@@ -6,7 +6,11 @@ import { requireActiveUser } from "@/dal/context";
 import { getOrCreateUserSettings } from "@/dal/settings";
 import { listAccountsWithBalances } from "@/dal/accounts";
 import { listCategoriesWithUsage } from "@/dal/categories";
-import { getQuickAddDefaults, getTransactionById } from "@/dal/transactions";
+import {
+  getFrequentTemplates,
+  getQuickAddDefaults,
+  getTransactionById,
+} from "@/dal/transactions";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,12 +35,13 @@ export default async function NewTransactionPage({
   const user = await requireActiveUser();
   const params = await searchParams;
 
-  const [userSettings, allAccounts, allCategories, quickDefaults] =
+  const [userSettings, allAccounts, allCategories, quickDefaults, templates] =
     await Promise.all([
       getOrCreateUserSettings(user),
       listAccountsWithBalances(user),
       listCategoriesWithUsage(user),
       getQuickAddDefaults(user),
+      getFrequentTemplates(user),
     ]);
 
   const activeAccounts = allAccounts.filter((a) => !a.isArchived);
@@ -83,6 +88,8 @@ export default async function NewTransactionPage({
         </Card>
       ) : (
         <QuickAddForm
+          userId={user.id}
+          templates={templates}
           accounts={activeAccounts.map((a) => ({
             id: a.id,
             name: a.name,

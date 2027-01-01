@@ -1,7 +1,13 @@
 import { config } from "dotenv";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { accounts, categories, transactions, users } from "@/db/schema";
+import {
+  accounts,
+  categories,
+  pushSubscriptions,
+  transactions,
+  users,
+} from "@/db/schema";
 import { getPool } from "@/db";
 import {
   withUserIdTransaction,
@@ -27,6 +33,7 @@ import { completeOnboarding } from "@/dal/onboarding";
 import {
   createSingleTransaction,
   createTransferTransaction,
+  getFrequentTemplates,
   getTransactionById,
   listTransactionsFiltered,
   permanentlyDeleteTransaction,
@@ -35,6 +42,14 @@ import {
   updateSingleTransaction,
 } from "@/dal/transactions";
 import { getDashboardData } from "@/dal/dashboard";
+import { getInsights } from "@/dal/insights";
+import {
+  listPushSubscriptions,
+  removePushSubscriptions,
+  savePushSubscription,
+} from "@/dal/push";
+import { addDays } from "@/domain/insights";
+import { getDhakaDateString } from "@/domain/timezone";
 import {
   createLoan,
   createPerson,
@@ -1133,6 +1148,244 @@ describe.runIf(dbReady)(
         reason: "ALREADY_PROCESSED",
       });
     }
+  });
+
+  it("adds an SMS once, even as another type, and keeps SMS keys per user", async () => {
+    const today = getDhakaDateString();
+    const makeAccount = (user: AuthenticatedUser, name: string) =>
+      createAccount(
+        {
+          name,
+          type: "bkash",
+          currency: "BDT",
+          openingBalanceMinor: 1_000_000,
+          openingDate: today,
+          icon: "wallet",
+          color: "#0f766e",
+        },
+        user,
+      );
+    const a1 = await makeAccount(userA, "SMS A1");
+    const a2 = await makeAccount(userA, "SMS A2");
+    const b1 = await makeAccount(userB, "SMS B1");
+    const key = `trx:SMS${Date.now()}`;
+    const expense = {
+      type: "expense" as const,
+      amountMinor: 5_000,
+      dhakaDate: today,
+      idempotencyKey: key,
+    };
+
+    const first = await createSingleTransaction(
+      { ...expense, accountId: a1.id },
+      userA,
+    );
+    const second = await createSingleTransaction(
+      { ...expense, accountId: a1.id },
+      userA,
+    );
+    expect(first.deduplicated).toBe(false);
+    expect(second.deduplicated).toBe(true);
+
+    const asTransfer = await createTransferTransaction(
+      {
+        fromAccountId: a1.id,
+        toAccountId: a2.id,
+        sentAmountMinor: 5_000,
+        receivedAmountMinor: 5_000,
+        dhakaDate: today,
+        idempotencyKey: key,
+      },
+      userA,
+    );
+    expect(asTransfer.deduplicated).toBe(true);
+    expect(
+      (await getAccountWithBalanceById(a1.id, userA))?.currentBalanceMinor,
+    ).toBe(995_000);
+
+    const other = await createSingleTransaction(
+      { ...expense, accountId: b1.id },
+      userB,
+    );
+    expect(other.deduplicated).toBe(false);
+  });
+
+  it("suggests only the user's own repeated entries as templates", async () => {
+    const today = getDhakaDateString();
+    const acc = await createAccount(
+      {
+        name: "Template account",
+        type: "cash",
+        currency: "BDT",
+        openingBalanceMinor: 1_000_000,
+        openingDate: today,
+        icon: "wallet",
+        color: "#0f766e",
+      },
+      userA,
+    );
+    const note = `রিকশা ${Date.now()}`;
+    const add = () =>
+      createSingleTransaction(
+        {
+          type: "expense",
+          accountId: acc.id,
+          amountMinor: 6_000,
+          dhakaDate: today,
+          note,
+        },
+        userA,
+      );
+    const mine = async (user: AuthenticatedUser) =>
+      (await getFrequentTemplates(user)).filter((t) => t.note === note);
+
+    await add();
+    await add();
+    expect(await mine(userA)).toHaveLength(0);
+    const third = await add();
+    expect(await mine(userA)).toMatchObject([
+      { type: "expense", accountId: acc.id, amountMinor: 6_000 },
+    ]);
+    expect(await mine(userB)).toHaveLength(0);
+
+    await softDeleteTransaction(third.transaction.id, userA);
+    expect(await mine(userA)).toHaveLength(0);
+    await restoreTransaction(third.transaction.id, userA);
+    await setAccountArchived(acc.id, true, userA);
+    expect(await mine(userA)).toHaveLength(0);
+  });
+
+  it("reminds about bills, dues and budgets, per user", async () => {
+    const today = getDhakaDateString();
+    const acc = await createAccount(
+      {
+        name: "Reminder account",
+        type: "cash",
+        currency: "BDT",
+        openingBalanceMinor: 10_000_000,
+        openingDate: today,
+        icon: "wallet",
+        color: "#0f766e",
+      },
+      userA,
+    );
+    const rule = (title: string, daysAhead: number) =>
+      createRecurringRule(
+        {
+          title,
+          type: "expense",
+          accountId: acc.id,
+          amountMinor: 50_000,
+          frequency: "monthly",
+          nextDueDate: addDays(today, daysAhead),
+        },
+        userA,
+      );
+    await rule("Near bill", 2);
+    await rule("Far bill", 5);
+
+    const person = await createPerson({ name: "Reminder person" }, userA);
+    const loan = await createLoan(
+      {
+        personId: person.id,
+        direction: "receivable",
+        currency: "BDT",
+        principalMinor: 100_000,
+        isOpeningDue: false,
+        accountId: acc.id,
+        dhakaDate: addDays(today, -10),
+        dueDate: addDays(today, -1),
+      },
+      userA,
+    );
+    if (!loan.ok) throw new Error("Loan was not created.");
+    const loanId = loan.loan.id;
+
+    const category = await createCategory(
+      { name: `Budget ${Date.now()}`, kind: "expense", icon: "tag", color: "#0f766e" },
+      userA,
+    );
+    await upsertBudget(
+      {
+        month: today.slice(0, 7),
+        categoryId: category.id,
+        limitMinor: 10_000,
+      },
+      userA,
+    );
+    await createSingleTransaction(
+      {
+        type: "expense",
+        accountId: acc.id,
+        categoryId: category.id,
+        amountMinor: 8_500,
+        dhakaDate: today,
+      },
+      userA,
+    );
+
+    const find = async (user: AuthenticatedUser, title: string) =>
+      (await getInsights(user)).reminders.find((r) => r.title === title);
+
+    expect(await find(userA, "Near bill")).toMatchObject({
+      kind: "bill",
+      daysUntil: 2,
+      amountMinor: 50_000,
+    });
+    expect(await find(userA, "Far bill")).toBeUndefined();
+    expect(await find(userA, "Reminder person")).toMatchObject({
+      kind: "receivable",
+      daysUntil: -1,
+      amountMinor: 100_000,
+    });
+    expect(await find(userA, category.name)).toMatchObject({
+      kind: "budget",
+      percentUsed: 85,
+      crossedRecently: true,
+    });
+    for (const title of ["Near bill", "Reminder person", category.name]) {
+      expect(await find(userB, title)).toBeUndefined();
+    }
+
+    // Repaid in full: nothing left to remind about
+    await recordLoanRepayment(
+      {
+        loanId,
+        accountId: acc.id,
+        principalRepaymentMinor: 100_000,
+        dhakaDate: today,
+      },
+      userA,
+    );
+    expect(await find(userA, "Reminder person")).toBeUndefined();
+  });
+
+  it("isolates notification devices between users", async () => {
+    const device = (name: string) => ({
+      endpoint: `https://fcm.googleapis.com/fcm/send/${name}`,
+      p256dh: "key",
+      auth: "auth",
+    });
+    await savePushSubscription(device("a"), userA);
+    await savePushSubscription(device("a"), userA);
+    await savePushSubscription(device("b"), userB);
+
+    expect(await listPushSubscriptions(userA)).toEqual([device("a")]);
+    await removePushSubscriptions(device("a").endpoint, userB);
+    await removePushSubscriptions(undefined, userB);
+    expect(await listPushSubscriptions(userA)).toEqual([device("a")]);
+    expect(await listPushSubscriptions(userB)).toEqual([]);
+
+    // Row level security holds even without a WHERE clause
+    const visibleToB = await withUserIdTransaction(userB.id, (tx) =>
+      tx.select().from(pushSubscriptions),
+    );
+    expect(visibleToB).toEqual([]);
+
+    for (let i = 0; i < 11; i++) {
+      await savePushSubscription(device(`extra-${i}`), userA);
+    }
+    expect(await listPushSubscriptions(userA)).toHaveLength(10);
   });
 
   it("deletes User A cleanly without affecting User B's data", async () => {

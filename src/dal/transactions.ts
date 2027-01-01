@@ -343,9 +343,9 @@ export async function createTransferTransaction(
         )
         .limit(1);
 
-      if (existing[0]?.transferGroupId) {
+      if (existing[0]) {
         return {
-          transferGroupId: existing[0].transferGroupId,
+          transferGroupId: existing[0].transferGroupId ?? existing[0].id,
           deduplicated: true,
         };
       }
@@ -1208,5 +1208,91 @@ export async function getQuickAddDefaults(user?: AuthenticatedUser): Promise<{
     }
 
     return { lastAccountId, recentCategoryIds };
+  }, user);
+}
+
+export interface TransactionTemplate {
+  type: "income" | "expense";
+  accountId: string;
+  categoryId: string | null;
+  categoryName: string | null;
+  amountMinor: number;
+  currency: "BDT" | "USD";
+  note: string | null;
+}
+
+/**
+ * Identical entries the user added by hand at least three times in the last 90
+ * days, most frequent first. Recurring items, fees and interest are left out.
+ */
+export async function getFrequentTemplates(
+  user?: AuthenticatedUser,
+): Promise<TransactionTemplate[]> {
+  const since = getDhakaDateString(new Date(Date.now() - 90 * 86_400_000));
+  return withUserDb(async (tx, userId) => {
+    const rows = await tx
+      .select({
+        type: transactions.type,
+        accountId: transactions.accountId,
+        categoryId: transactions.categoryId,
+        categoryName: categories.name,
+        signedAmountMinor: transactions.signedAmountMinor,
+        currency: transactions.currency,
+        note: transactions.note,
+      })
+      .from(transactions)
+      .innerJoin(
+        accounts,
+        and(
+          eq(accounts.userId, transactions.userId),
+          eq(accounts.id, transactions.accountId),
+          eq(accounts.isArchived, false),
+        ),
+      )
+      .leftJoin(
+        categories,
+        and(
+          eq(categories.userId, transactions.userId),
+          eq(categories.id, transactions.categoryId),
+        ),
+      )
+      .where(
+        and(
+          eq(transactions.userId, userId),
+          inArray(transactions.type, ["income", "expense"]),
+          isNull(transactions.deletedAt),
+          isNull(transactions.transferGroupId),
+          isNull(transactions.loanId),
+          gte(transactions.dhakaDate, since),
+          or(isNotNull(transactions.note), isNotNull(transactions.categoryId)),
+          or(
+            isNull(transactions.categoryId),
+            eq(categories.isArchived, false),
+          ),
+          sql`NOT EXISTS (SELECT 1 FROM ${recurringOccurrences} WHERE ${recurringOccurrences.userId} = ${transactions.userId} AND ${recurringOccurrences.transactionId} = ${transactions.id})`,
+        ),
+      )
+      .groupBy(
+        transactions.type,
+        transactions.accountId,
+        transactions.categoryId,
+        categories.name,
+        transactions.signedAmountMinor,
+        transactions.currency,
+        transactions.note,
+      )
+      .having(sql`COUNT(*) >= 3`)
+      .orderBy(sql`COUNT(*) DESC`, sql`MAX(${transactions.createdAt}) DESC`)
+      .limit(6);
+
+    return rows.map((r) => ({
+      type: r.type === "income" ? "income" : "expense",
+      accountId: r.accountId,
+      categoryId: r.categoryId,
+      categoryName: r.categoryName,
+      amountMinor: Math.abs(r.signedAmountMinor),
+      currency: r.currency,
+      note: r.note,
+    }));
   }, user);
 }

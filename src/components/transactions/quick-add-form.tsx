@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, useTransition, type ChangeEvent } from "react";
+import { useEffect, useState, useTransition, type ChangeEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Camera, Delete, X } from "lucide-react";
+import { Camera, Delete, Wand2, X } from "lucide-react";
 import {
   createTransactionAction,
   type TxActionResult,
@@ -11,9 +11,17 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { BN } from "@/i18n/bn";
-import { toBanglaDigits, type CurrencyCode, type DigitStyle } from "@/domain/format";
+import type { TransactionTemplate } from "@/dal/transactions";
+import { parseEntryText } from "@/domain/entry-parser";
+import {
+  formatMoney,
+  toBanglaDigits,
+  type CurrencyCode,
+  type DigitStyle,
+} from "@/domain/format";
 import { USER_LIMITS } from "@/domain/limits";
 import { RATE_SCALE } from "@/domain/money";
+import { saveDraft } from "@/lib/drafts";
 import { cn } from "@/lib/utils";
 
 export interface QuickAddAccountOption {
@@ -83,6 +91,8 @@ const KEYPAD_KEYS = [
 ] as const;
 
 export function QuickAddForm({
+  userId,
+  templates,
   accounts,
   categories,
   recentCategoryIds,
@@ -93,6 +103,8 @@ export function QuickAddForm({
   digitStyle,
   initial,
 }: {
+  userId: string;
+  templates: TransactionTemplate[];
   accounts: QuickAddAccountOption[];
   categories: QuickAddCategoryOption[];
   recentCategoryIds: string[];
@@ -130,6 +142,13 @@ export function QuickAddForm({
   const [tags, setTags] = useState(initial?.tags ?? "");
   const [idempotencyKey, setIdempotencyKey] = useState(makeIdempotencyKey);
   const [result, setResult] = useState<TxActionResult>({ status: "idle" });
+  const [entryText, setEntryText] = useState("");
+  const [fillResult, setFillResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  // Set when saving failed without an answer from the server.
+  const [canKeepDraft, setCanKeepDraft] = useState(false);
   const [receipt, setReceipt] = useState<File | null>(null);
   const [receiptError, setReceiptError] = useState<string | null>(null);
   // Set when the transaction was saved but its receipt was not uploaded.
@@ -184,6 +203,74 @@ export function QuickAddForm({
     });
   }
 
+  function fillFromText(text: string) {
+    const parsed = parseEntryText(text, {
+      accounts,
+      categories,
+      today: defaultDate,
+    });
+    if (!parsed.ok) {
+      const messages = {
+        EMPTY: BN.entry.empty,
+        SECRET: BN.entry.secret,
+        NO_AMOUNT: BN.entry.noAmount,
+        UNKNOWN_SMS: BN.entry.unknownSms,
+      };
+      setFillResult({ ok: false, message: messages[parsed.reason] });
+      return;
+    }
+
+    const { entry } = parsed;
+    setMode(entry.mode);
+    setAmount(entry.amount);
+    setFee(entry.fee);
+    setReceivedAmount("");
+    setNote(entry.note);
+    setDhakaDate(entry.dhakaDate);
+    setCategoryId(entry.categoryId ?? "");
+    if (entry.accountId) setAccountId(entry.accountId);
+    if (entry.toAccountId) setToAccountId(entry.toAccountId);
+    setIdempotencyKey(
+      entry.trxId ? `trx:${entry.trxId}` : makeIdempotencyKey(),
+    );
+    setResult({ status: "idle" });
+    setEntryText("");
+
+    const accountUnclear =
+      !entry.accountId || (entry.mode === "transfer" && !entry.toAccountId);
+    setFillResult({
+      ok: true,
+      message: accountUnclear ? BN.entry.filledCheckAccount : BN.entry.filled,
+    });
+  }
+
+  // Text shared from another app arrives after "#", which browsers never send
+  // to the server. See public/sw.js.
+  useEffect(() => {
+    const shared = /^#text=(.+)$/.exec(window.location.hash)?.[1];
+    if (!shared) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    try {
+      fillFromText(decodeURIComponent(shared));
+    } catch {
+      setFillResult({ ok: false, message: BN.entry.noAmount });
+    }
+    // Runs once for the text this page was opened with.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function applyTemplate(t: TransactionTemplate) {
+    setMode(t.type);
+    setAmount((t.amountMinor / 100).toFixed(2));
+    setAccountId(t.accountId);
+    setCategoryId(t.categoryId ?? "");
+    setNote(t.note ?? "");
+    setDhakaDate(defaultDate);
+    setIdempotencyKey(makeIdempotencyKey());
+    setResult({ status: "idle" });
+    setFillResult({ ok: true, message: BN.entry.filled });
+  }
+
   function handleReceiptChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
@@ -202,6 +289,8 @@ export function QuickAddForm({
   }
 
   function finishSave(addAnother: boolean) {
+    setFillResult(null);
+    setCanKeepDraft(false);
     setPendingReceipt(null);
     setReceipt(null);
     setReceiptError(null);
@@ -232,21 +321,42 @@ export function QuickAddForm({
     }
   }
 
+  function collectFields(): Record<string, string> {
+    return {
+      mode,
+      accountId,
+      toAccountId,
+      categoryId,
+      amount,
+      receivedAmount: isCrossCurrencyTransfer ? receivedAmount : "",
+      fee: mode === "transfer" ? fee : "",
+      exchangeRate: isForeignSingle ? exchangeRate : "",
+      dhakaDate,
+      note,
+      tags,
+      idempotencyKey,
+    };
+  }
+
+  function keepDraft() {
+    const kept = saveDraft(userId, {
+      id: idempotencyKey,
+      fields: collectFields(),
+      savedAt: new Date().toISOString(),
+    });
+    if (!kept) {
+      setResult({ status: "error", message: BN.drafts.storeFailed });
+      return;
+    }
+    setResult({ status: "idle" });
+    finishSave(true);
+  }
+
   function submitForm(addAnother: boolean) {
     setResult({ status: "idle" });
+    setCanKeepDraft(false);
     const fd = new FormData();
-    fd.set("mode", mode);
-    fd.set("accountId", accountId);
-    fd.set("toAccountId", toAccountId);
-    fd.set("categoryId", categoryId);
-    fd.set("amount", amount);
-    fd.set("receivedAmount", isCrossCurrencyTransfer ? receivedAmount : "");
-    fd.set("fee", mode === "transfer" ? fee : "");
-    fd.set("exchangeRate", isForeignSingle ? exchangeRate : "");
-    fd.set("dhakaDate", dhakaDate);
-    fd.set("note", note);
-    fd.set("tags", tags);
-    fd.set("idempotencyKey", idempotencyKey);
+    for (const [k, v] of Object.entries(collectFields())) fd.set(k, v);
 
     startTransition(async () => {
       try {
@@ -261,7 +371,8 @@ export function QuickAddForm({
         }
       } catch {
         // Weak internet: preserve all typed data AND keep same idempotencyKey for safe retry!
-        setResult({ status: "error", message: BN.auth.genericError });
+        setResult({ status: "error", message: BN.drafts.noConnection });
+        setCanKeepDraft(true);
       }
     });
   }
@@ -316,6 +427,73 @@ export function QuickAddForm({
 
   return (
     <div className="space-y-5">
+      {/* Fill from text or SMS */}
+      <div className="space-y-2.5 rounded-xl border border-border bg-card p-4">
+        <Label htmlFor="entry-text">{BN.entry.label}</Label>
+        <textarea
+          id="entry-text"
+          rows={2}
+          maxLength={1000}
+          value={entryText}
+          onChange={(e) => setEntryText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              fillFromText(entryText);
+            }
+          }}
+          placeholder={BN.entry.placeholder}
+          className="w-full resize-y rounded-lg border border-border bg-background px-3 py-2.5 text-base text-foreground placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => fillFromText(entryText)}
+        >
+          <Wand2 className="h-4 w-4" aria-hidden="true" />
+          <span>{BN.entry.fillButton}</span>
+        </Button>
+        {fillResult ? (
+          <p
+            role={fillResult.ok ? "status" : "alert"}
+            className={cn(
+              "text-xs",
+              fillResult.ok ? "text-primary" : "text-destructive",
+            )}
+          >
+            {fillResult.message}
+          </p>
+        ) : null}
+
+        {templates.length > 0 ? (
+          <div className="space-y-1.5 border-t border-border pt-3">
+            <p className="text-xs text-muted-foreground">
+              {BN.entry.templatesTitle}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {templates.map((t) => (
+                <button
+                  key={`${t.type}-${t.accountId}-${t.categoryId}-${t.amountMinor}-${t.note}`}
+                  type="button"
+                  onClick={() => applyTemplate(t)}
+                  className="inline-flex min-h-[44px] max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-3.5 text-sm font-medium text-foreground transition-colors hover:bg-muted"
+                >
+                  <span className="truncate">{t.note || t.categoryName}</span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    {formatMoney(t.amountMinor, {
+                      currency: t.currency,
+                      digitStyle,
+                      hideDecimals: t.amountMinor % 100 === 0,
+                    })}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
       {/* Type Switcher */}
       <div className="grid grid-cols-3 gap-1 rounded-xl border border-border bg-card p-1">
         {(
@@ -639,6 +817,21 @@ export function QuickAddForm({
           className="rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive"
         >
           {result.message}
+          {canKeepDraft ? (
+            <div className="mt-2 space-y-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={keepDraft}
+              >
+                {BN.drafts.keepButton}
+              </Button>
+              {receipt ? (
+                <p className="text-xs">{BN.drafts.receiptNotKept}</p>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
 

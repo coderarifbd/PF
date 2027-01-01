@@ -4,7 +4,9 @@ import { getOrCreateUserSettings } from "@/dal/settings";
 import { listAccountsWithBalances } from "@/dal/accounts";
 import { listMySessions } from "@/actions/settings";
 import { SettingsPanels } from "@/components/settings/settings-panels";
+import { PushRemindersCard } from "@/components/settings/push-reminders-card";
 import { BN } from "@/i18n/bn";
+import { getPushPublicKey } from "@/lib/push";
 
 export const dynamic = "force-dynamic";
 
@@ -21,6 +23,8 @@ export default async function SettingsPage() {
     listAccountsWithBalances(user),
   ]);
 
+  const pushPublicKey = getPushPublicKey();
+
   return (
     <div className="space-y-6">
       <div>
@@ -31,6 +35,10 @@ export default async function SettingsPage() {
           প্রোফাইল, নিরাপত্তা, ব্যাকআপ, ইমপোর্ট ও অ্যাকাউন্ট পরিচালনা
         </p>
       </div>
+
+      {pushPublicKey ? (
+        <PushRemindersCard userId={user.id} publicKey={pushPublicKey} />
+      ) : null}
 
       <SettingsPanels
         user={{ name: user.name, email: user.email }}

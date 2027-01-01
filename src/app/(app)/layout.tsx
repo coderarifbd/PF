@@ -23,7 +23,7 @@ export default async function AuthenticatedAppLayout({
   }
 
   return (
-    <AppShell userName={user.name} userEmail={user.email}>
+    <AppShell userId={user.id} userName={user.name} userEmail={user.email}>
       {children}
     </AppShell>
   );

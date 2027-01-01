@@ -108,7 +108,7 @@ export interface DashboardData {
   latestTransactions: DashboardLatestTx[];
 }
 
-function convertCurrencyToMain(
+export function convertCurrencyToMain(
   amountMinor: number,
   fromCurrency: CurrencyCode,
   mainCurrency: CurrencyCode,
@@ -145,6 +145,32 @@ function addDaysToIsoDate(isoDate: string, days: number): string {
   return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
 }
 
+/** The user's current month, which may start on a day other than the 1st. */
+export function resolveCurrentPeriod(
+  todayDhaka: string,
+  monthStartDay: number,
+): { month: string; startDate: string; endDate: string } {
+  const [yStr, mStr, dStr] = todayDhaka.split("-");
+  let year = Number(yStr);
+  let month = Number(mStr);
+  if (Number(dStr) < monthStartDay) {
+    // Before custom month start day -> belongs to previous cycle
+    const prev = new Date(Date.UTC(year, month - 2, 1));
+    year = prev.getUTCFullYear();
+    month = prev.getUTCMonth() + 1;
+  }
+  const { startDate, endDate } = getDhakaMonthBounds(
+    year,
+    month,
+    monthStartDay,
+  );
+  return {
+    month: `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}`,
+    startDate,
+    endDate,
+  };
+}
+
 export async function getDashboardData(
   user?: AuthenticatedUser,
 ): Promise<DashboardData> {
@@ -155,22 +181,8 @@ export async function getDashboardData(
   const monthStartDay = userSettings.monthStartDay;
 
   const todayDhaka = getDhakaDateString();
-  const [yStr, mStr, dStr] = todayDhaka.split("-");
-  let periodYear = Number(yStr);
-  let periodMonth = Number(mStr);
-  if (Number(dStr) < monthStartDay) {
-    // Before custom month start day -> belongs to previous cycle
-    const prev = new Date(Date.UTC(periodYear, periodMonth - 2, 1));
-    periodYear = prev.getUTCFullYear();
-    periodMonth = prev.getUTCMonth() + 1;
-  }
-
-  const periodBounds = getDhakaMonthBounds(
-    periodYear,
-    periodMonth,
-    monthStartDay,
-  );
-  const currentBudgetMonth = `${String(periodYear).padStart(4, "0")}-${String(periodMonth).padStart(2, "0")}`;
+  const periodBounds = resolveCurrentPeriod(todayDhaka, monthStartDay);
+  const currentBudgetMonth = periodBounds.month;
   const lastSixMonths = getLastSixYearMonths(todayDhaka);
   const sixMonthsStart = `${lastSixMonths[0]}-01`;
   const upcomingCutoff = addDaysToIsoDate(todayDhaka, 14);

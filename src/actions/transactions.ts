@@ -19,6 +19,8 @@ export interface TxActionResult {
   status: "idle" | "success" | "error";
   message?: string;
   transactionId?: string;
+  /** The same SMS was already added earlier */
+  duplicate?: boolean;
 }
 
 const createTxSchema = z.object({
@@ -49,6 +51,15 @@ const updateTxSchema = z.object({
   note: z.string().trim().max(300).optional(),
   tagsRaw: z.string().max(200).optional(),
 });
+
+/** Entries filled from an SMS use its transaction ID as the idempotency key. */
+const isSmsKey = (key?: string) => key?.startsWith("trx:") ?? false;
+
+const SMS_ALREADY_ADDED: TxActionResult = {
+  status: "error",
+  duplicate: true,
+  message: BN.transactions.smsAlreadyAdded,
+};
 
 function parseTags(raw?: string): string[] {
   if (!raw) return [];
@@ -119,7 +130,7 @@ export async function createTransactionAction(
         return { status: "error", message: "ট্রান্সফার ফি সঠিক নয়।" };
       }
 
-      await createTransferTransaction({
+      const transfer = await createTransferTransaction({
         fromAccountId: parsed.data.accountId,
         toAccountId: parsed.data.toAccountId,
         sentAmountMinor: amountMinor,
@@ -129,6 +140,9 @@ export async function createTransactionAction(
         note: parsed.data.note,
         idempotencyKey: parsed.data.idempotencyKey,
       });
+      if (transfer.deduplicated && isSmsKey(parsed.data.idempotencyKey)) {
+        return SMS_ALREADY_ADDED;
+      }
 
       revalidatePath("/transactions");
       revalidatePath("/accounts");
@@ -156,6 +170,9 @@ export async function createTransactionAction(
       tagNames: parseTags(parsed.data.tagsRaw),
       idempotencyKey: parsed.data.idempotencyKey,
     });
+    if (res.deduplicated && isSmsKey(parsed.data.idempotencyKey)) {
+      return SMS_ALREADY_ADDED;
+    }
 
     revalidatePath("/transactions");
     revalidatePath("/accounts");

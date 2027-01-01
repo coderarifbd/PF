@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, MessageCircle } from "lucide-react";
 import { z } from "zod";
 import { requireActiveUser } from "@/dal/context";
 import { getOrCreateUserSettings } from "@/dal/settings";
@@ -21,7 +21,8 @@ import {
   PersonActions,
 } from "@/components/loans/loan-record-actions";
 import { RepaymentForm } from "@/components/loans/repayment-form";
-import { formatMoney } from "@/domain/format";
+import { formatMoney, type CurrencyCode } from "@/domain/format";
+import { toWhatsAppNumber } from "@/domain/phone";
 import { formatDhakaDate, getDhakaDateString } from "@/domain/timezone";
 import { BN } from "@/i18n/bn";
 import { cn } from "@/lib/utils";
@@ -59,6 +60,18 @@ export default async function PersonLedgerPage({
   const mainCurrency = userSettings.mainCurrency;
   const today = getDhakaDateString();
 
+  // Remind in the currency that was lent, not a converted total.
+  const owed = (["BDT", "USD"] as CurrencyCode[])
+    .map((currency) => ({
+      currency,
+      minor: ledger.loans
+        .filter((l) => l.direction === "receivable" && l.currency === currency)
+        .reduce((sum, l) => sum + l.remainingMinor, 0),
+    }))
+    .filter((o) => o.minor > 0)
+    .map((o) => formatMoney(o.minor, { currency: o.currency, digitStyle }));
+  const whatsAppNumber = toWhatsAppNumber(ledger.person.phone);
+
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-3">
@@ -85,6 +98,27 @@ export default async function PersonLedgerPage({
           note: ledger.person.note,
         }}
       />
+
+      {owed.length > 0 ? (
+        whatsAppNumber ? (
+          <Button asChild variant="outline" className="w-full sm:w-auto">
+            <a
+              href={`https://wa.me/${whatsAppNumber}?text=${encodeURIComponent(
+                BN.loans.reminderMessage(ledger.person.name, owed.join(" + ")),
+              )}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <MessageCircle className="h-4 w-4" aria-hidden="true" />
+              <span>{BN.loans.whatsAppReminder}</span>
+            </a>
+          </Button>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            {BN.loans.whatsAppNeedsPhone}
+          </p>
+        )
+      ) : null}
 
       {/* Person Summary */}
       <div className="grid gap-3 sm:grid-cols-2">

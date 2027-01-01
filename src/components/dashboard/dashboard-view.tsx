@@ -11,6 +11,7 @@ import {
   Wallet,
 } from "lucide-react";
 import type { DashboardData } from "@/dal/dashboard";
+import type { InsightsData } from "@/dal/insights";
 import { toggleHideAmountsAction } from "@/actions/settings";
 import {
   Card,
@@ -21,6 +22,10 @@ import {
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { CategoryExpenseChart } from "@/components/charts/category-expense-chart";
+import {
+  RemindersCard,
+  SpendingInsights,
+} from "@/components/dashboard/insights-panel";
 import { UpcomingBillRow } from "@/components/dashboard/upcoming-bill-row";
 import { SixMonthTrendChart } from "@/components/charts/six-month-trend-chart";
 import { formatMoney, toBanglaDigits } from "@/domain/format";
@@ -48,9 +53,11 @@ function txTypeLabel(type: string): string {
 export function DashboardView({
   userName,
   data,
+  insights,
 }: {
   userName: string;
   data: DashboardData;
+  insights: InsightsData;
 }) {
   const [hidden, setHidden] = useState(data.hideAmounts);
   const [isPending, startTransition] = useTransition();
@@ -131,6 +138,12 @@ export function DashboardView({
           </Button>
         </div>
       </div>
+
+      <RemindersCard
+        reminders={insights.reminders}
+        digitStyle={digitStyle}
+        masked={hidden}
+      />
 
       {/* Net Worth & Total Balance */}
       <Card>
@@ -232,6 +245,14 @@ export function DashboardView({
           </strong>
         </div>
       ) : null}
+
+      <SpendingInsights
+        insights={insights}
+        totalBalanceMinor={data.totalBalanceBaseMinor}
+        currency={mainCurrency}
+        digitStyle={digitStyle}
+        masked={hidden}
+      />
 
       {/* Balance per Account */}
       <div className="space-y-3">
