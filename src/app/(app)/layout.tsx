@@ -1,0 +1,30 @@
+import type { ReactNode } from "react";
+import { redirect } from "next/navigation";
+import { AuthAccessError, requireActiveUser } from "@/dal/context";
+import { AppShell } from "@/components/layout/app-shell";
+
+export const dynamic = "force-dynamic";
+
+export default async function AuthenticatedAppLayout({
+  children,
+}: {
+  children: ReactNode;
+}) {
+  let user;
+  try {
+    user = await requireActiveUser();
+  } catch (error) {
+    if (error instanceof AuthAccessError) {
+      if (error.code === "EMAIL_UNVERIFIED") {
+        redirect("/verify-email");
+      }
+    }
+    redirect("/login");
+  }
+
+  return (
+    <AppShell userName={user.name} userEmail={user.email}>
+      {children}
+    </AppShell>
+  );
+}

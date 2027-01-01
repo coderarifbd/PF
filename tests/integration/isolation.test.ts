@@ -1,0 +1,800 @@
+import { config } from "dotenv";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { accounts, categories, transactions, users } from "@/db/schema";
+import { getPool } from "@/db";
+import {
+  withUserIdTransaction,
+  type AuthenticatedUser,
+} from "@/dal/context";
+import {
+  createAccount,
+  getAccountWithBalanceById,
+  listAccountsWithBalances,
+  reconcileAccountBalance,
+  setAccountArchived,
+  updateAccount,
+} from "@/dal/accounts";
+import {
+  createCategory,
+  deleteCategoryIfUnused,
+  listCategoriesWithUsage,
+  mergeCategories,
+  setCategoryArchived,
+  updateCategory,
+} from "@/dal/categories";
+import { completeOnboarding } from "@/dal/onboarding";
+import {
+  createSingleTransaction,
+  createTransferTransaction,
+  getTransactionById,
+  listTransactionsFiltered,
+  permanentlyDeleteTransaction,
+  restoreTransaction,
+  softDeleteTransaction,
+  updateSingleTransaction,
+} from "@/dal/transactions";
+import { getDashboardData } from "@/dal/dashboard";
+import {
+  createLoan,
+  createPerson,
+  getPersonLedger,
+  recordLoanRepayment,
+} from "@/dal/loans";
+import {
+  copyBudgetsFromLastMonth,
+  getMonthlyBudgets,
+  upsertBudget,
+} from "@/dal/budgets";
+import {
+  createRecurringRule,
+  processRecurringOccurrence,
+} from "@/dal/recurring";
+import { createSavingsGoal, setGoalAllocation } from "@/dal/goals";
+import {
+  getAccountStatement,
+  getPeriodReport,
+  listTransactionsForCsvExport,
+} from "@/dal/reports";
+import { exportUserBackupJson, restoreUserBackupJson } from "@/dal/backup";
+import {
+  deleteAttachmentById,
+  getAttachmentById,
+  uploadTransactionReceipt,
+} from "@/dal/attachments";
+
+config({ path: ".env.local" });
+config({ path: ".env" });
+
+const hasDbUrl = Boolean(process.env.DATABASE_URL);
+
+async function canConnectToDb(): Promise<boolean> {
+  if (!hasDbUrl) return false;
+  try {
+    const client = await getPool().connect();
+    await client.query("SELECT 1");
+    client.release();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const dbReady = await canConnectToDb();
+
+describe.runIf(dbReady)(
+  "Two-user isolation & PostgreSQL RLS (Phase 2: Accounts & Categories)",
+  () => {
+
+  let userA: AuthenticatedUser;
+  let userB: AuthenticatedUser;
+  let userAAccountId: string;
+  let userACategoryId: string;
+  let userBCategoryId: string;
+
+  beforeAll(async () => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const pool = getPool();
+
+    const resA = await pool.query<{ id: string; name: string; email: string }>(
+      `INSERT INTO "users" ("name", "email", "email_verified", "role", "status")
+       VALUES ($1, $2, true, 'user', 'active')
+       RETURNING "id", "name", "email"`,
+      ["Test User A", `isolation-a-${suffix}@test.local`],
+    );
+    const resB = await pool.query<{ id: string; name: string; email: string }>(
+      `INSERT INTO "users" ("name", "email", "email_verified", "role", "status")
+       VALUES ($1, $2, true, 'user', 'active')
+       RETURNING "id", "name", "email"`,
+      ["Test User B", `isolation-b-${suffix}@test.local`],
+    );
+
+    const rowA = resA.rows[0]!;
+    const rowB = resB.rows[0]!;
+
+    userA = {
+      id: rowA.id,
+      name: rowA.name,
+      email: rowA.email,
+      emailVerified: true,
+      role: "user",
+      status: "active",
+      deletedAt: null,
+    };
+    userB = {
+      id: rowB.id,
+      name: rowB.name,
+      email: rowB.email,
+      emailVerified: true,
+      role: "user",
+      status: "active",
+      deletedAt: null,
+    };
+
+    await completeOnboarding(
+      {
+        mainCurrency: "BDT",
+        defaultUsdRateMicros: 120_000_000,
+        digitStyle: "bn",
+        initialAccounts: [
+          {
+            name: "User A Cash",
+            type: "cash",
+            currency: "BDT",
+            openingBalanceMinor: 500_000,
+          },
+        ],
+      },
+      userA,
+    );
+
+    const accA = await createAccount(
+      {
+        name: "User A Bank",
+        type: "bank",
+        currency: "BDT",
+        openingBalanceMinor: 1_000_000,
+        openingDate: "2026-12-31",
+      },
+      userA,
+    );
+    userAAccountId = accA.id;
+
+    const catA = await createCategory(
+      { name: "User A Secret Cat", kind: "expense" },
+      userA,
+    );
+    userACategoryId = catA.id;
+
+    const catB = await createCategory(
+      { name: "User B Cat", kind: "expense" },
+      userB,
+    );
+    userBCategoryId = catB.id;
+  }, 30_000);
+
+  afterAll(async () => {
+    const pool = getPool();
+    if (userA?.id) {
+      await pool.query(`DELETE FROM "users" WHERE "id" = $1`, [userA.id]);
+    }
+    if (userB?.id) {
+      await pool.query(`DELETE FROM "users" WHERE "id" = $1`, [userB.id]);
+    }
+  }, 30_000);
+
+  it("blocks User B from reading, editing, archiving, or reconciling User A's account", async () => {
+    const foundByB = await getAccountWithBalanceById(userAAccountId, userB);
+    expect(foundByB).toBeNull();
+
+    const updatedByB = await updateAccount(
+      userAAccountId,
+      {
+        name: "Hacked Name",
+        type: "bank",
+        openingBalanceMinor: 0,
+        openingDate: "2026-12-31",
+      },
+      userB,
+    );
+    expect(updatedByB).toBeNull();
+
+    const archivedByB = await setAccountArchived(userAAccountId, true, userB);
+    expect(archivedByB).toBeNull();
+
+    const reconciledByB = await reconcileAccountBalance(
+      { accountId: userAAccountId, realBalanceMinor: 9_999_999 },
+      userB,
+    );
+    expect(reconciledByB.found).toBe(false);
+
+    // Verify User A's account is completely untouched
+    const stillA = await getAccountWithBalanceById(userAAccountId, userA);
+    expect(stillA?.name).toBe("User A Bank");
+    expect(stillA?.currentBalanceMinor).toBe(1_000_000);
+    expect(stillA?.isArchived).toBe(false);
+  });
+
+  it("blocks User B from editing, archiving, merging, or deleting User A's category", async () => {
+    const upd = await updateCategory(
+      userACategoryId,
+      { name: "Hacked Cat" },
+      userB,
+    );
+    expect(upd).toBeNull();
+
+    const arch = await setCategoryArchived(userACategoryId, true, userB);
+    expect(arch).toBeNull();
+
+    const del = await deleteCategoryIfUnused(userACategoryId, userB);
+    expect(del).toEqual({ ok: false, reason: "NOT_FOUND" });
+
+    const merge = await mergeCategories(
+      userACategoryId,
+      userBCategoryId,
+      userB,
+    );
+    expect(merge).toEqual({ ok: false, reason: "NOT_FOUND" });
+  });
+
+  it("enforces PostgreSQL RLS even when a query forgets the WHERE user_id filter", async () => {
+    const accountsSeenByB = await withUserIdTransaction(userB.id, async (tx) =>
+      // Intentionally NO WHERE clause — RLS MUST filter out all of User A's rows!
+      tx.select().from(accounts),
+    );
+    expect(accountsSeenByB.some((a) => a.userId === userA.id)).toBe(false);
+
+    const categoriesSeenByB = await withUserIdTransaction(
+      userB.id,
+      async (tx) => tx.select().from(categories),
+    );
+    expect(categoriesSeenByB.some((c) => c.userId === userA.id)).toBe(false);
+  });
+
+  it("enforces database composite FK against linking User B's record to User A's account/category", async () => {
+    await expect(
+      withUserIdTransaction(userB.id, async (tx) => {
+        await tx.insert(transactions).values({
+          userId: userB.id,
+          type: "expense",
+          accountId: userAAccountId, // Belongs to User A!
+          signedAmountMinor: -10_000,
+          currency: "BDT",
+          exchangeRateMicros: 1_000_000,
+          baseAmountMinor: -10_000,
+          occurredAt: new Date(),
+          dhakaDate: "2026-12-31",
+        });
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      withUserIdTransaction(userB.id, async (tx) => {
+        await tx.insert(categories).values({
+          userId: userB.id,
+          parentId: userACategoryId, // Belongs to User A!
+          name: "Cross User Sub",
+          kind: "expense",
+        });
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("isolates concurrent requests from User A and User B on the same pool", async () => {
+    const [listA, listB, catsA, catsB] = await Promise.all([
+      listAccountsWithBalances(userA),
+      listAccountsWithBalances(userB),
+      listCategoriesWithUsage(userA),
+      listCategoriesWithUsage(userB),
+    ]);
+
+    expect(listA.length).toBeGreaterThanOrEqual(2);
+    expect(listA.every((a) => a.userId === userA.id)).toBe(true);
+    expect(listB.every((a) => a.userId === userB.id)).toBe(true);
+    expect(listB.some((a) => a.id === userAAccountId)).toBe(false);
+
+    expect(catsA.every((c) => c.userId === userA.id)).toBe(true);
+    expect(catsB.every((c) => c.userId === userB.id)).toBe(true);
+    expect(catsB.some((c) => c.id === userACategoryId)).toBe(false);
+  });
+
+  it("reconciles User A's account and updates derived balance accurately", async () => {
+    const res = await reconcileAccountBalance(
+      {
+        accountId: userAAccountId,
+        realBalanceMinor: 1_150_000,
+        note: "Test reconcile",
+      },
+      userA,
+    );
+    expect(res.found).toBe(true);
+    expect(res.adjusted).toBe(true);
+    expect(res.diffMinor).toBe(150_000);
+
+    const updated = await getAccountWithBalanceById(userAAccountId, userA);
+    expect(updated?.currentBalanceMinor).toBe(1_150_000);
+  });
+
+  it("Phase 3: prevents double-submit duplicates via idempotencyKey and isolates transactions between users", async () => {
+    const idemKey = `idem-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const first = await createSingleTransaction(
+      {
+        type: "expense",
+        accountId: userAAccountId,
+        categoryId: userACategoryId,
+        amountMinor: 50_000,
+        dhakaDate: "2026-12-31",
+        note: "Double tap test",
+        idempotencyKey: idemKey,
+      },
+      userA,
+    );
+    const second = await createSingleTransaction(
+      {
+        type: "expense",
+        accountId: userAAccountId,
+        categoryId: userACategoryId,
+        amountMinor: 50_000,
+        dhakaDate: "2026-12-31",
+        note: "Double tap test",
+        idempotencyKey: idemKey,
+      },
+      userA,
+    );
+
+    expect(first.deduplicated).toBe(false);
+    expect(second.deduplicated).toBe(true);
+    expect(second.transaction.id).toBe(first.transaction.id);
+
+    // User B cannot read, edit, soft-delete, restore, or purge User A's transaction
+    expect(await getTransactionById(first.transaction.id, userB)).toBeNull();
+    expect(
+      await updateSingleTransaction(
+        first.transaction.id,
+        {
+          accountId: userAAccountId,
+          amountMinor: 100,
+          dhakaDate: "2026-12-31",
+        },
+        userB,
+      ),
+    ).toBeNull();
+    expect(
+      (await softDeleteTransaction(first.transaction.id, userB)).ok,
+    ).toBe(false);
+    expect(
+      (await restoreTransaction(first.transaction.id, userB)).ok,
+    ).toBe(false);
+    expect(
+      (await permanentlyDeleteTransaction(first.transaction.id, userB)).ok,
+    ).toBe(false);
+
+    // Soft-delete & restore for User A works cleanly and updates derived balance
+    const balBefore = (await getAccountWithBalanceById(userAAccountId, userA))!
+      .currentBalanceMinor;
+    await softDeleteTransaction(first.transaction.id, userA);
+    const balDeleted = (await getAccountWithBalanceById(userAAccountId, userA))!
+      .currentBalanceMinor;
+    expect(balDeleted).toBe(balBefore + 50_000);
+
+    await restoreTransaction(first.transaction.id, userA);
+    const balRestored = (await getAccountWithBalanceById(userAAccountId, userA))!
+      .currentBalanceMinor;
+    expect(balRestored).toBe(balBefore);
+  });
+
+  it("Phase 3: USD -> BDT transfer with fee updates both accounts and counts only fee as expense", async () => {
+    const usdAcc = await createAccount(
+      {
+        name: "User A Payoneer",
+        type: "payoneer",
+        currency: "USD",
+        openingBalanceMinor: 50_000, // $500.00
+        openingDate: "2026-12-31",
+      },
+      userA,
+    );
+
+    const bdtBefore = (await getAccountWithBalanceById(userAAccountId, userA))!
+      .currentBalanceMinor;
+
+    await createTransferTransaction(
+      {
+        fromAccountId: usdAcc.id,
+        toAccountId: userAAccountId,
+        sentAmountMinor: 10_000, // $100.00
+        receivedAmountMinor: 1_200_000, // ৳12,000.00
+        feeMinor: 200, // $2.00 fee -> ৳240.00 expense
+        dhakaDate: "2026-12-31",
+      },
+      userA,
+    );
+
+    const usdAfter = (await getAccountWithBalanceById(usdAcc.id, userA))!
+      .currentBalanceMinor;
+    const bdtAfter = (await getAccountWithBalanceById(userAAccountId, userA))!
+      .currentBalanceMinor;
+
+    // $500 - $100 - $2 fee = $398.00 (39,800 cents)
+    expect(usdAfter).toBe(39_800);
+    // BDT increased by exact received ৳12,000.00
+    expect(bdtAfter).toBe(bdtBefore + 1_200_000);
+
+    const filtered = await listTransactionsFiltered(
+      { accountId: usdAcc.id },
+      userA,
+    );
+    // Only the $2.00 fee (৳240.00 = 24,000 paisa) is counted as expense; transfer legs excluded!
+    expect(filtered.totals.incomeBaseMinor).toBe(0);
+    expect(filtered.totals.expenseBaseMinor).toBe(24_000);
+  });
+
+  it("Phase 4: isolates Dashboard totals between User A and User B and matches filtered period totals", async () => {
+    const [dashA, dashB] = await Promise.all([
+      getDashboardData(userA),
+      getDashboardData(userB),
+    ]);
+
+    // User B must see zero of User A's accounts, balances, or transactions
+    expect(dashB.accounts.some((a) => a.id === userAAccountId)).toBe(false);
+    expect(dashB.latestTransactions.length).toBe(0);
+    expect(dashB.thisMonth.incomeBaseMinor).toBe(0);
+    expect(dashB.thisMonth.expenseBaseMinor).toBe(0);
+
+    // User A's Dashboard this-month totals MUST exactly equal filtered list totals for the same period
+    const filteredSamePeriod = await listTransactionsFiltered(
+      {
+        fromDate: dashA.currentPeriodStart,
+        toDate: dashA.currentPeriodEnd,
+      },
+      userA,
+    );
+    expect(dashA.thisMonth.incomeBaseMinor).toBe(
+      filteredSamePeriod.totals.incomeBaseMinor,
+    );
+    expect(dashA.thisMonth.expenseBaseMinor).toBe(
+      filteredSamePeriod.totals.expenseBaseMinor,
+    );
+    expect(dashA.thisMonth.netBaseMinor).toBe(
+      filteredSamePeriod.totals.netBaseMinor,
+    );
+  });
+
+  it("Phase 5: enforces opening due, partial repayment, strict overpayment block, interest as income, and two-user loan isolation", async () => {
+    const personA = await createPerson({ name: "Karim Bhai" }, userA);
+
+    // 1. Opening due does NOT change account balance
+    const balBeforeOpening = (await getAccountWithBalanceById(
+      userAAccountId,
+      userA,
+    ))!.currentBalanceMinor;
+
+    const openingLoanRes = await createLoan(
+      {
+        personId: personA.id,
+        direction: "receivable",
+        currency: "BDT",
+        principalMinor: 50_000, // ৳500
+        isOpeningDue: true,
+        dhakaDate: "2026-12-31",
+      },
+      userA,
+    );
+    expect(openingLoanRes.ok).toBe(true);
+    const balAfterOpening = (await getAccountWithBalanceById(
+      userAAccountId,
+      userA,
+    ))!.currentBalanceMinor;
+    expect(balAfterOpening).toBe(balBeforeOpening);
+
+    // 2. Partial repayment (৳200) + Overpayment attempt (৳350 > ৳300 remaining) strictly blocked!
+    const loanId = openingLoanRes.ok ? openingLoanRes.loan.id : "";
+    const partialRes = await recordLoanRepayment(
+      {
+        loanId,
+        accountId: userAAccountId,
+        principalRepaymentMinor: 20_000,
+        dhakaDate: "2026-12-31",
+      },
+      userA,
+    );
+    expect(partialRes).toEqual({
+      ok: true,
+      remainingAfterMinor: 30_000,
+      settled: false,
+    });
+
+    const overpayRes = await recordLoanRepayment(
+      {
+        loanId,
+        accountId: userAAccountId,
+        principalRepaymentMinor: 35_000,
+        dhakaDate: "2026-12-31",
+      },
+      userA,
+    );
+    expect(overpayRes.ok).toBe(false);
+    if (!overpayRes.ok) {
+      expect(overpayRes.reason).toBe("OVERPAYMENT");
+      expect(overpayRes.remainingBeforeMinor).toBe(30_000);
+    }
+
+    // 3. Final repayment (৳300) + interest (৳25) settles loan
+    const finalRes = await recordLoanRepayment(
+      {
+        loanId,
+        accountId: userAAccountId,
+        principalRepaymentMinor: 30_000,
+        interestMinor: 2_500,
+        dhakaDate: "2026-12-31",
+      },
+      userA,
+    );
+    expect(finalRes).toEqual({
+      ok: true,
+      remainingAfterMinor: 0,
+      settled: true,
+    });
+
+    // 4. Two-user isolation: User B cannot see User A's person ledger, create a loan on User A's person, or repay User A's loan
+    expect(await getPersonLedger(personA.id, userB)).toBeNull();
+    const crossLoan = await createLoan(
+      {
+        personId: personA.id,
+        direction: "receivable",
+        currency: "BDT",
+        principalMinor: 10_000,
+        isOpeningDue: true,
+        dhakaDate: "2026-12-31",
+      },
+      userB,
+    );
+    expect(crossLoan.ok).toBe(false);
+
+    const crossRepay = await recordLoanRepayment(
+      {
+        loanId,
+        accountId: userAAccountId,
+        principalRepaymentMinor: 1_000,
+        dhakaDate: "2026-12-31",
+      },
+      userB,
+    );
+    expect(crossRepay.ok).toBe(false);
+  });
+
+  it("Phase 6: enforces recurring double-confirm block, shared savings goal balance cap, budgets copy, and two-user isolation", async () => {
+    // 1. Budgets + copy from previous month + two-user isolation
+    await upsertBudget(
+      { month: "2026-11", categoryId: null, limitMinor: 2_000_000 },
+      userA,
+    );
+    const copied = await copyBudgetsFromLastMonth("2026-12", userA);
+    expect(copied.copiedCount).toBe(1);
+
+    const bBudgets = await getMonthlyBudgets("2026-12", userB);
+    expect(bBudgets.overall).toBeNull();
+
+    // 2. Recurring: same dueDate confirmed twice MUST fail on 2nd attempt
+    const ruleRes = await createRecurringRule(
+      {
+        title: "Internet Bill",
+        type: "expense",
+        accountId: userAAccountId,
+        amountMinor: 100_000,
+        frequency: "monthly",
+        nextDueDate: "2026-12-15",
+      },
+      userA,
+    );
+    expect(ruleRes.ok).toBe(true);
+    const ruleId = ruleRes.ok ? ruleRes.rule.id : "";
+
+    const firstConfirm = await processRecurringOccurrence(
+      { ruleId, dueDate: "2026-12-15", action: "confirm" },
+      userA,
+    );
+    expect(firstConfirm.ok).toBe(true);
+
+    const secondConfirm = await processRecurringOccurrence(
+      { ruleId, dueDate: "2026-12-15", action: "confirm" },
+      userA,
+    );
+    expect(secondConfirm).toEqual({ ok: false, reason: "ALREADY_PROCESSED" });
+
+    // User B cannot confirm/skip User A's recurring rule
+    const crossConfirm = await processRecurringOccurrence(
+      { ruleId, dueDate: "2027-01-15", action: "confirm" },
+      userB,
+    );
+    expect(crossConfirm).toEqual({ ok: false, reason: "NOT_FOUND" });
+
+    // 3. Savings goals sharing one account cannot allocate more than account balance
+    const savAcc = await createAccount(
+      {
+        name: "User A Savings",
+        type: "savings",
+        currency: "BDT",
+        openingBalanceMinor: 100_000, // ৳1,000
+        openingDate: "2026-12-31",
+      },
+      userA,
+    );
+
+    const g1 = await createSavingsGoal(
+      { name: "Goal 1", accountId: savAcc.id, targetMinor: 200_000 },
+      userA,
+    );
+    const g2 = await createSavingsGoal(
+      { name: "Goal 2", accountId: savAcc.id, targetMinor: 200_000 },
+      userA,
+    );
+    expect(g1.ok && g2.ok).toBe(true);
+
+    const alloc1 = await setGoalAllocation(
+      { goalId: g1.ok ? g1.goalId : "", allocatedMinor: 70_000 },
+      userA,
+    );
+    expect(alloc1).toEqual({ ok: true });
+
+    // Allocating ৳400 to Goal 2 when only ৳300 remains unallocated MUST be blocked!
+    const alloc2Over = await setGoalAllocation(
+      { goalId: g2.ok ? g2.goalId : "", allocatedMinor: 40_000 },
+      userA,
+    );
+    expect(alloc2Over.ok).toBe(false);
+    if (!alloc2Over.ok) {
+      expect(alloc2Over.reason).toBe("EXCEEDS_ACCOUNT_BALANCE");
+      expect(alloc2Over.availableMinor).toBe(30_000);
+    }
+
+    // User B cannot allocate to User A's goal
+    const crossAlloc = await setGoalAllocation(
+      { goalId: g1.ok ? g1.goalId : "", allocatedMinor: 10_000 },
+      userB,
+    );
+    expect(crossAlloc).toEqual({ ok: false, reason: "NOT_FOUND" });
+  });
+
+  it("Phase 7: Report totals match Dashboard totals, statement running balance matches derived balance, and User B is isolated", async () => {
+    const dashA = await getDashboardData(userA);
+    const reportA = await getPeriodReport(
+      {
+        mode: "custom",
+        fromDate: dashA.currentPeriodStart,
+        toDate: dashA.currentPeriodEnd,
+      },
+      userA,
+    );
+
+    expect(reportA.current.incomeBaseMinor).toBe(
+      dashA.thisMonth.incomeBaseMinor,
+    );
+    expect(reportA.current.expenseBaseMinor).toBe(
+      dashA.thisMonth.expenseBaseMinor,
+    );
+    expect(reportA.current.netBaseMinor).toBe(dashA.thisMonth.netBaseMinor);
+
+    const accA = await getAccountWithBalanceById(userAAccountId, userA);
+    const stmtA = await getAccountStatement(
+      {
+        accountId: userAAccountId,
+        fromDate: "2026-01-01",
+        toDate: "2027-12-31",
+      },
+      userA,
+    );
+    expect(stmtA).not.toBeNull();
+    expect(stmtA?.closingBalanceMinor).toBe(accA?.currentBalanceMinor);
+
+    // User B cannot access User A's account statement or CSV rows
+    const stmtCross = await getAccountStatement(
+      {
+        accountId: userAAccountId,
+        fromDate: "2026-01-01",
+        toDate: "2027-12-31",
+      },
+      userB,
+    );
+    expect(stmtCross).toBeNull();
+
+    const csvB = await listTransactionsForCsvExport(
+      { accountId: userAAccountId },
+      userB,
+    );
+    expect(csvB.length).toBe(0);
+  });
+
+  it("Phase 8: receipt isolation + JSON export then restore into empty account gives identical totals", async () => {
+    // 1. Receipt attachment isolation
+    const txRes = await createSingleTransaction(
+      {
+        type: "expense",
+        accountId: userAAccountId,
+        amountMinor: 15_000,
+        dhakaDate: "2026-12-31",
+        note: "Receipt test",
+      },
+      userA,
+    );
+
+    const uploadRes = await uploadTransactionReceipt(
+      {
+        transactionId: txRes.transaction.id,
+        mimeType: "image/png",
+        bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      },
+      userA,
+    );
+    expect(uploadRes.ok).toBe(true);
+    const attId = uploadRes.ok ? uploadRes.attachment.id : "";
+
+    // User B cannot view or delete User A's receipt
+    expect(await getAttachmentById(attId, userB)).toBeNull();
+    expect(await deleteAttachmentById(attId, userB)).toEqual({ ok: false });
+
+    // Cleanup receipt as User A
+    expect(await deleteAttachmentById(attId, userA)).toEqual({ ok: true });
+
+    // 2. Export User A's backup and restore into a brand-new empty User C
+    const dashBefore = await getDashboardData(userA);
+    const backup = await exportUserBackupJson(userA);
+
+    const pool = getPool();
+    const resC = await pool.query<{ id: string; name: string; email: string }>(
+      `INSERT INTO "users" ("name", "email", "email_verified", "role", "status")
+       VALUES ($1, $2, true, 'user', 'active')
+       RETURNING "id", "name", "email"`,
+      ["Restore User C", `restore-c-${Date.now()}@test.local`],
+    );
+    const rowC = resC.rows[0]!;
+    const userC: AuthenticatedUser = {
+      id: rowC.id,
+      name: rowC.name,
+      email: rowC.email,
+      emailVerified: true,
+      role: "user",
+      status: "active",
+      deletedAt: null,
+    };
+
+    try {
+      const restored = await restoreUserBackupJson(backup, userC);
+      expect(restored.ok).toBe(true);
+
+      const dashRestored = await getDashboardData(userC);
+      expect(dashRestored.totalBalanceBaseMinor).toBe(
+        dashBefore.totalBalanceBaseMinor,
+      );
+      expect(dashRestored.netWorth.netWorthMinor).toBe(
+        dashBefore.netWorth.netWorthMinor,
+      );
+      expect(dashRestored.thisMonth.incomeBaseMinor).toBe(
+        dashBefore.thisMonth.incomeBaseMinor,
+      );
+      expect(dashRestored.thisMonth.expenseBaseMinor).toBe(
+        dashBefore.thisMonth.expenseBaseMinor,
+      );
+    } finally {
+      await pool.query(`DELETE FROM "users" WHERE "id" = $1`, [userC.id]);
+    }
+  });
+
+  it("deletes User A cleanly without affecting User B's data", async () => {
+    const pool = getPool();
+    await pool.query(`DELETE FROM "users" WHERE "id" = $1`, [userA.id]);
+    userA = { ...userA, id: "" };
+
+    const bCats = await listCategoriesWithUsage(userB);
+    expect(bCats.some((c) => c.id === userBCategoryId)).toBe(true);
+
+    const checkUserA = await pool.query(
+      `SELECT id FROM "users" WHERE "id" = $1`,
+      [userB.id],
+    );
+    expect(checkUserA.rows.length).toBe(1);
+    expect(eq(users.id, userB.id)).toBeDefined();
+  });
+},
+);
