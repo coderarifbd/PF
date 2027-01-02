@@ -1,11 +1,10 @@
 "use client";
 
 import { useActionState, useState, useTransition } from "react";
-import { Download, LogOut, Trash2, Upload } from "lucide-react";
+import { Download, LogOut, Upload } from "lucide-react";
 import {
   changePasswordAction,
   revokeSessionAction,
-  scheduleAccountDeletionAction,
   signOutAllDevicesAction,
   updatePreferencesAction,
   updateProfileAction,
@@ -71,10 +70,6 @@ export function SettingsPanels({
   );
   const [restoreState, restoreAction, isRestoring] = useActionState(
     restoreBackupAction,
-    initialState,
-  );
-  const [deleteState, deleteAction, isDeleting] = useActionState(
-    scheduleAccountDeletionAction,
     initialState,
   );
 
@@ -610,43 +605,6 @@ export function SettingsPanels({
               {csvResult.message}
             </p>
           ) : null}
-        </CardContent>
-      </Card>
-
-      {/* 6. Account Deletion (7-day grace) */}
-      <Card className="border-destructive/40">
-        <CardHeader>
-          <CardTitle className="text-lg text-destructive">
-            অ্যাকাউন্ট স্থায়ীভাবে মুছে ফেলুন
-          </CardTitle>
-          <CardDescription>
-            সতর্কতা: অ্যাকাউন্ট মুছার অনুরোধ করলে সব ডিভাইস থেকে লগআউট হয়ে
-            যাবে। ৭ দিন পর আপনার সব হিসাব, লেনদেন ও রশিদ স্থায়ীভাবে মুছে যাবে।
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form action={deleteAction} className="space-y-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="del-confirm">
-                নিশ্চিত করতে বড় অক্ষরে <strong>DELETE</strong> লিখুন
-              </Label>
-              <Input
-                id="del-confirm"
-                name="confirmPhrase"
-                placeholder="DELETE"
-                required
-              />
-            </div>
-            {deleteState.status === "error" && deleteState.message ? (
-              <p role="alert" className="text-sm text-destructive">
-                {deleteState.message}
-              </p>
-            ) : null}
-            <Button type="submit" variant="destructive" disabled={isDeleting}>
-              <Trash2 className="h-4 w-4" />
-              <span>অ্যাকাউন্ট মুছার অনুরোধ করুন</span>
-            </Button>
-          </form>
         </CardContent>
       </Card>
     </div>

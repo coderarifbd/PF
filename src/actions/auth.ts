@@ -171,6 +171,7 @@ export async function loginAction(
     return { status: "error", message: BN.auth.rateLimited };
   }
 
+  let isDeletionPending = false;
   try {
     const result = await getAuth().api.signInEmail({
       body: {
@@ -198,6 +199,7 @@ export async function loginAction(
       await getAuth().api.signOut({ headers: await headers() });
       return { status: "error", message: BN.auth.suspendedError };
     }
+    isDeletionPending = Boolean(dbUser[0]?.deletedAt);
 
     await getDb()
       .update(users)
@@ -207,7 +209,7 @@ export async function loginAction(
     return { status: "error", message: BN.auth.loginGenericError };
   }
 
-  redirect("/dashboard");
+  redirect(isDeletionPending ? "/cancel-deletion" : "/dashboard");
 }
 
 export async function resendVerificationAction(

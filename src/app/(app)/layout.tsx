@@ -18,6 +18,9 @@ export default async function AuthenticatedAppLayout({
       if (error.code === "EMAIL_UNVERIFIED") {
         redirect("/verify-email");
       }
+      if (error.code === "ACCOUNT_DELETED") {
+        redirect("/cancel-deletion");
+      }
     }
     redirect("/login");
   }

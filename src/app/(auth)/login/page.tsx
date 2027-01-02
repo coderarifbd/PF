@@ -18,11 +18,16 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 };
 
-export default async function LoginPage() {
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ deletion?: string }>;
+}) {
   const user = await getServerUser();
-  if (user && user.emailVerified && user.status === "active" && !user.deletedAt) {
-    redirect("/dashboard");
+  if (user && user.emailVerified && user.status === "active") {
+    redirect(user.deletedAt ? "/cancel-deletion" : "/dashboard");
   }
+  const { deletion } = await searchParams;
 
   const googleEnabled = Boolean(
     process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET,
@@ -34,7 +39,15 @@ export default async function LoginPage() {
         <CardTitle>{BN.auth.loginTitle}</CardTitle>
         <CardDescription>{BN.auth.loginSubtitle}</CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
+        {deletion === "requested" ? (
+          <p
+            role="status"
+            className="rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm"
+          >
+            {BN.accountDeletion.requested}
+          </p>
+        ) : null}
         <LoginForm googleEnabled={googleEnabled} />
       </CardContent>
     </Card>

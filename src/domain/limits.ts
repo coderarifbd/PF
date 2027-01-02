@@ -20,6 +20,8 @@ export const USER_LIMITS = {
   defaultPageSize: 25,
   /** Account deletion grace period in days */
   accountDeletionGraceDays: 7,
+  /** How recent a Google login must be to count as proof for deletion */
+  freshLoginSeconds: 10 * 60,
   /** Password reset token lifetime in seconds (30 minutes) */
   passwordResetExpirySeconds: 30 * 60,
   /** Email verification resend cooldown in seconds */

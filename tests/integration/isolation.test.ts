@@ -92,6 +92,12 @@ import {
   uploadTransactionReceipt,
 } from "@/dal/attachments";
 
+import {
+  cancelAccountDeletion,
+  getDeletionCheck,
+  getPurgeDate,
+  scheduleAccountDeletion,
+} from "@/dal/account-deletion";
 import { purgeExpiredUsers } from "@/dal/purge";
 import * as storage from "@/lib/storage";
 import { GET as purgeCron } from "@/app/api/cron/purge/route";
@@ -1391,6 +1397,60 @@ describe.runIf(dbReady)(
       await savePushSubscription(device(`extra-${i}`), userA);
     }
     expect(await listPushSubscriptions(userA)).toHaveLength(10);
+  });
+
+  it("schedules and cancels account deletion for one user only", async () => {
+    const pool = getPool();
+    const sessionCount = async (id: string) =>
+      (await pool.query(`SELECT 1 FROM "sessions" WHERE "user_id" = $1`, [id]))
+        .rowCount;
+    for (const u of [userA, userB]) {
+      await pool.query(
+        `INSERT INTO "sessions" ("user_id", "token", "expires_at")
+         VALUES ($1, $2, now() + interval '1 day')`,
+        [u.id, `deletion-test-${u.id}`],
+      );
+    }
+
+    await scheduleAccountDeletion(userA.id);
+    const daysLeft =
+      ((await getPurgeDate(userA.id))!.getTime() - Date.now()) / 86_400_000;
+    expect(daysLeft).toBeGreaterThan(6.9);
+    expect(daysLeft).toBeLessThanOrEqual(7);
+    expect(await sessionCount(userA.id)).toBe(0);
+    expect(await getPurgeDate(userB.id)).toBeNull();
+    expect(await sessionCount(userB.id)).toBe(1);
+
+    expect(await cancelAccountDeletion(userB.id)).toBe(true);
+    expect(await getPurgeDate(userA.id)).not.toBeNull();
+    expect(await cancelAccountDeletion(userA.id)).toBe(true);
+    const { rows } = await pool.query(
+      `SELECT "deleted_at", "purge_after" FROM "users" WHERE "id" = $1`,
+      [userA.id],
+    );
+    expect(rows[0]).toEqual({ deleted_at: null, purge_after: null });
+    expect(
+      await cancelAccountDeletion("00000000-0000-4000-8000-000000000000"),
+    ).toBe(false);
+  });
+
+  it("asks for a password, or a fresh login when there is none", async () => {
+    const now = new Date();
+    const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000);
+    const add = (provider: string, password: string | null) =>
+      getPool().query(
+        `INSERT INTO "auth_accounts" ("user_id", "account_id", "provider_id", "password")
+         VALUES ($1, $2, $3, $4)`,
+        [userB.id, `deletion-${userB.id}`, provider, password],
+      );
+
+    await add("google", null);
+    expect(await getDeletionCheck(userB.id, minutesAgo(9), now)).toBe("confirmed");
+    expect(await getDeletionCheck(userB.id, minutesAgo(11), now)).toBe("google");
+
+    // Once a password exists, a recent login alone is no longer enough
+    await add("credential", "hash");
+    expect(await getDeletionCheck(userB.id, minutesAgo(1), now)).toBe("password");
   });
 
   // Purging acts on every expired account, so never run it on a remote database.

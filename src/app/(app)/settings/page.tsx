@@ -1,11 +1,15 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
+import { getDeletionCheck } from "@/dal/account-deletion";
 import { requireActiveUser } from "@/dal/context";
 import { getOrCreateUserSettings } from "@/dal/settings";
 import { listAccountsWithBalances } from "@/dal/accounts";
 import { listMySessions } from "@/actions/settings";
 import { SettingsPanels } from "@/components/settings/settings-panels";
+import { DeleteAccountCard } from "@/components/settings/delete-account-card";
 import { PushRemindersCard } from "@/components/settings/push-reminders-card";
 import { BN } from "@/i18n/bn";
+import { getAuth } from "@/lib/auth";
 import { getPushPublicKey } from "@/lib/push";
 
 export const dynamic = "force-dynamic";
@@ -24,6 +28,11 @@ export default async function SettingsPage() {
   ]);
 
   const pushPublicKey = getPushPublicKey();
+  const session = await getAuth().api.getSession({ headers: await headers() });
+  const deletionCheck = await getDeletionCheck(
+    user.id,
+    session?.session.createdAt ?? new Date(0),
+  );
 
   return (
     <div className="space-y-6">
@@ -54,6 +63,8 @@ export default async function SettingsPage() {
           .filter((a) => !a.isArchived)
           .map((a) => ({ id: a.id, name: a.name, currency: a.currency }))}
       />
+
+      <DeleteAccountCard email={user.email} check={deletionCheck} />
     </div>
   );
 }

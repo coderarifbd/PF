@@ -5,7 +5,12 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { requireActiveUser } from "@/dal/context";
+import {
+  cancelAccountDeletion,
+  getDeletionCheck,
+  scheduleAccountDeletion,
+} from "@/dal/account-deletion";
+import { getServerUser, requireActiveUser } from "@/dal/context";
 import { removePushSubscriptions } from "@/dal/push";
 import {
   setHideAmountsPreference,
@@ -14,8 +19,8 @@ import {
 import { getDb } from "@/db";
 import { sessions, users } from "@/db/schema/auth";
 import { getAuth } from "@/lib/auth";
+import { AUTH_RATE_LIMITS, consumeRateLimit } from "@/lib/rate-limit";
 import { parseExchangeRateToMicros } from "@/domain/money";
-import { USER_LIMITS } from "@/domain/limits";
 import { BN } from "@/i18n/bn";
 import type { ActionResult } from "./accounts";
 
@@ -44,7 +49,7 @@ const changePasswordSchema = z
 
 const deleteAccountSchema = z.object({
   confirmPhrase: z.string().trim(),
-  currentPassword: z.string().optional(),
+  currentPassword: z.string().max(128).optional(),
 });
 
 export async function toggleHideAmountsAction(
@@ -225,7 +230,8 @@ export async function signOutAllDevicesAction(): Promise<void> {
 }
 
 /**
- * Schedules account deletion with a 7-day grace period and signs out all devices.
+ * Schedules account deletion with a 7-day grace period and signs out all
+ * devices. Needs the password, or a fresh Google login if there is none.
  */
 export async function scheduleAccountDeletionAction(
   _prev: ActionResult,
@@ -237,33 +243,65 @@ export async function scheduleAccountDeletionAction(
   });
 
   if (!parsed.success || parsed.data.confirmPhrase !== "DELETE") {
-    return {
-      status: "error",
-      message: 'নিশ্চিত করতে নিচের ঘরে ঠিকভাবে "DELETE" লিখুন।',
-    };
+    return { status: "error", message: BN.accountDeletion.wrongPhrase };
   }
 
-  const user = await requireActiveUser();
-  const now = new Date();
-  const purgeAfter = new Date(
-    now.getTime() + USER_LIMITS.accountDeletionGraceDays * 24 * 60 * 60 * 1000,
-  );
+  try {
+    const user = await requireActiveUser();
+    const requestHeaders = await headers();
+    const session = await getAuth().api.getSession({ headers: requestHeaders });
+    const check = await getDeletionCheck(
+      user.id,
+      session?.session.createdAt ?? new Date(0),
+    );
 
-  await getDb()
-    .update(users)
-    .set({
-      deletedAt: now,
-      purgeAfter,
-      updatedAt: now,
-    })
-    .where(eq(users.id, user.id));
+    if (check === "google") {
+      return { status: "error", message: BN.accountDeletion.googleExpired };
+    }
+    if (check === "password") {
+      const limit = await consumeRateLimit(
+        AUTH_RATE_LIMITS.confirmDeletion,
+        `user:${user.id}`,
+      );
+      if (!limit.allowed) {
+        return { status: "error", message: BN.auth.rateLimited };
+      }
+      try {
+        await getAuth().api.verifyPassword({
+          body: { password: parsed.data.currentPassword ?? "" },
+          headers: requestHeaders,
+        });
+      } catch {
+        return { status: "error", message: BN.accountDeletion.wrongPassword };
+      }
+    }
 
-  await getDb().delete(sessions).where(eq(sessions.userId, user.id));
+    await scheduleAccountDeletion(user.id);
+  } catch {
+    return { status: "error", message: BN.auth.genericError };
+  }
+
   try {
     await getAuth().api.signOut({ headers: await headers() });
   } catch {
-    // Ignore
+    // Ignore cookie cleanup error
   }
+  redirect("/login?deletion=requested");
+}
 
-  redirect("/login");
+/** Keeps an account that is waiting to be deleted. Signing in is the proof. */
+export async function cancelAccountDeletionAction(): Promise<ActionResult> {
+  try {
+    const user = await getServerUser();
+    if (
+      !user?.emailVerified ||
+      user.status !== "active" ||
+      !(await cancelAccountDeletion(user.id))
+    ) {
+      return { status: "error", message: BN.auth.genericError };
+    }
+  } catch {
+    return { status: "error", message: BN.auth.genericError };
+  }
+  redirect("/dashboard");
 }

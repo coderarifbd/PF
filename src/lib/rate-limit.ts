@@ -30,6 +30,11 @@ export const AUTH_RATE_LIMITS = {
     maxAttempts: 1,
     windowSeconds: 60,
   },
+  confirmDeletion: {
+    action: "auth:confirm-deletion",
+    maxAttempts: 5,
+    windowSeconds: 15 * 60,
+  },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 /**

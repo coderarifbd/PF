@@ -5,7 +5,15 @@ import { authClient } from "@/lib/auth-client";
 import { Button } from "@/components/ui/button";
 import { BN } from "@/i18n/bn";
 
-export function GoogleSignInButton({ enabled }: { enabled: boolean }) {
+export function GoogleSignInButton({
+  enabled,
+  callbackURL = "/dashboard",
+  label = BN.auth.googleButton,
+}: {
+  enabled: boolean;
+  callbackURL?: string;
+  label?: string;
+}) {
   const [loading, setLoading] = useState(false);
 
   if (!enabled) {
@@ -17,7 +25,7 @@ export function GoogleSignInButton({ enabled }: { enabled: boolean }) {
     try {
       await authClient.signIn.social({
         provider: "google",
-        callbackURL: "/dashboard",
+        callbackURL,
       });
     } catch {
       setLoading(false);
@@ -50,7 +58,7 @@ export function GoogleSignInButton({ enabled }: { enabled: boolean }) {
           d="M12 4.76c1.76 0 3.35.61 4.6 1.8l3.45-3.45C17.95 1.19 15.23 0 12 0 7.31 0 3.25 2.69 1.25 6.63l4 3.1C6.2 6.88 8.86 4.76 12 4.76z"
         />
       </svg>
-      <span>{loading ? BN.app.loading : BN.auth.googleButton}</span>
+      <span>{loading ? BN.app.loading : label}</span>
     </Button>
   );
 }
