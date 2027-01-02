@@ -1,5 +1,5 @@
 import { config } from "dotenv";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   accounts,
@@ -91,6 +91,11 @@ import {
   getAttachmentById,
   uploadTransactionReceipt,
 } from "@/dal/attachments";
+
+import { purgeExpiredUsers } from "@/dal/purge";
+import * as storage from "@/lib/storage";
+import { GET as purgeCron } from "@/app/api/cron/purge/route";
+import { NextRequest } from "next/server";
 
 config({ path: ".env.local" });
 config({ path: ".env" });
@@ -1387,6 +1392,172 @@ describe.runIf(dbReady)(
     }
     expect(await listPushSubscriptions(userA)).toHaveLength(10);
   });
+
+  // Purging acts on every expired account, so never run it on a remote database.
+  const isLocalDb = /@(127\.0\.0\.1|localhost)[:/]/.test(
+    process.env.DATABASE_URL ?? "",
+  );
+  it.runIf(isLocalDb)(
+    "purges only accounts whose grace period has ended, with their receipts",
+    async () => {
+      const pool = getPool();
+      const day = 24 * 60 * 60 * 1000;
+      const today = getDhakaDateString();
+
+      const makeUser = async (name: string, purgeInDays: number | null) => {
+        const res = await pool.query<{ id: string }>(
+          `INSERT INTO "users" ("name", "email", "email_verified", "deleted_at", "purge_after")
+           VALUES ($1, $2, true, $3, $4) RETURNING "id"`,
+          [
+            name,
+            `purge-${name}-${Date.now()}@test.local`,
+            purgeInDays === null ? null : new Date(),
+            purgeInDays === null ? null : new Date(Date.now() + purgeInDays * day),
+          ],
+        );
+        const user: AuthenticatedUser = {
+          ...userB,
+          id: res.rows[0]!.id,
+          name,
+        };
+        // Linked records exercise every ON DELETE RESTRICT relation
+        const acc = await createAccount(
+          {
+            name: "Cash",
+            type: "cash",
+            currency: "BDT",
+            openingBalanceMinor: 1_000_000,
+            openingDate: today,
+          },
+          user,
+        );
+        const cat = await createCategory({ name: "Food", kind: "expense" }, user);
+        const person = await createPerson({ name: "Friend" }, user);
+        const loan = await createLoan(
+          {
+            personId: person.id,
+            direction: "receivable",
+            principalMinor: 5_000,
+            currency: "BDT",
+            accountId: acc.id,
+            isOpeningDue: false,
+            dhakaDate: today,
+          },
+          user,
+        );
+        const rule = await createRecurringRule(
+          {
+            title: "Rent",
+            type: "expense",
+            amountMinor: 1_000,
+            accountId: acc.id,
+            categoryId: cat.id,
+            frequency: "monthly",
+            nextDueDate: today,
+          },
+          user,
+        );
+        if (!rule.ok) throw new Error("rule failed");
+        const paid = await processRecurringOccurrence(
+          { ruleId: rule.rule.id, dueDate: today, action: "confirm" },
+          user,
+        );
+        const goal = await createSavingsGoal(
+          { name: "Goal", targetMinor: 10_000, accountId: acc.id },
+          user,
+        );
+        expect([loan.ok, paid.ok, goal.ok]).toEqual([true, true, true]);
+        const txn = await createSingleTransaction(
+          {
+            type: "expense",
+            amountMinor: 1_000,
+            accountId: acc.id,
+            categoryId: cat.id,
+            dhakaDate: today,
+          },
+          user,
+        );
+        const receipt = await uploadTransactionReceipt(
+          {
+            transactionId: txn.transaction.id,
+            mimeType: "image/png",
+            bytes: Buffer.from(name),
+          },
+          user,
+        );
+        if (!receipt.ok) throw new Error("receipt upload failed");
+        return { id: user.id, key: receipt.attachment.storageKey };
+      };
+      const exists = async (u: { id: string; key: string }) => ({
+        row:
+          (await pool.query(`SELECT 1 FROM "users" WHERE "id" = $1`, [u.id]))
+            .rowCount === 1,
+        file: (await storage.readPrivateReceiptObject(u.key)) !== null,
+      });
+      const kept = { row: true, file: true };
+      const gone = { row: false, file: false };
+
+      const expired = await makeUser("expired", -1);
+      const stuck = await makeUser("stuck", -2);
+      const waiting = await makeUser("waiting", 3);
+      const active = await makeUser("active", null);
+
+      // A receipt that cannot be deleted keeps that account for the next run
+      const realDelete = storage.deletePrivateReceiptObjectOrThrow;
+      const spy = vi
+        .spyOn(storage, "deletePrivateReceiptObjectOrThrow")
+        .mockImplementation(async (key) => {
+          if (key === stuck.key) throw new Error("storage down");
+          await realDelete(key);
+        });
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await purgeExpiredUsers()).toEqual({
+          purgedCount: 1,
+          failedCount: 1,
+        });
+      } finally {
+        spy.mockRestore();
+        log.mockRestore();
+      }
+      expect(await exists(expired)).toEqual(gone);
+      expect(await exists(stuck)).toEqual(kept);
+      expect(await exists(waiting)).toEqual(kept);
+      expect(await exists(active)).toEqual(kept);
+
+      // The next run goes through the route, the way Vercel Cron calls it
+      vi.stubEnv("CRON_SECRET", "test-secret");
+      try {
+        const call = (secret: string) =>
+          purgeCron(
+            new NextRequest("http://localhost/api/cron/purge", {
+              headers: { authorization: `Bearer ${secret}` },
+            }),
+          );
+        expect((await call("wrong")).status).toBe(401);
+        expect(await exists(stuck)).toEqual(kept);
+
+        const res = await call("test-secret");
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({
+          ok: true,
+          purgedCount: 1,
+          failedCount: 0,
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(await exists(stuck)).toEqual(gone);
+      expect(await exists(waiting)).toEqual(kept);
+      expect(await exists(active)).toEqual(kept);
+
+      // Clean up the accounts that were rightly kept
+      for (const u of [waiting, active]) {
+        await pool.query(`DELETE FROM "users" WHERE "id" = $1`, [u.id]);
+        await storage.deletePrivateReceiptObject(u.key);
+      }
+    },
+  );
 
   it("deletes User A cleanly without affecting User B's data", async () => {
     const pool = getPool();

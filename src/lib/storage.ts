@@ -140,28 +140,37 @@ export async function readPrivateReceiptObject(
   }
 }
 
+/** Best-effort cleanup: a file that cannot be deleted is ignored. */
 export async function deletePrivateReceiptObject(
+  storageKey: string,
+): Promise<void> {
+  try {
+    await deletePrivateReceiptObjectOrThrow(storageKey);
+  } catch {
+    // Ignore failures during cleanup
+  }
+}
+
+/** Succeeds only when the file is gone. An already missing file is fine. */
+export async function deletePrivateReceiptObjectOrThrow(
   storageKey: string,
 ): Promise<void> {
   const cfg = getS3Config();
   if (cfg) {
-    try {
-      const client = getS3Client(cfg);
-      await client.send(
-        new DeleteObjectCommand({
-          Bucket: cfg.bucket,
-          Key: storageKey,
-        }),
-      );
-    } catch {
-      // Ignore missing object during cleanup
-    }
+    // S3 reports success for a key that does not exist
+    await getS3Client(cfg).send(
+      new DeleteObjectCommand({ Bucket: cfg.bucket, Key: storageKey }),
+    );
     return;
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("Private receipt storage is not configured.");
   }
 
   try {
     await unlink(getLocalFilePath(storageKey));
-  } catch {
-    // Ignore missing local file
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
